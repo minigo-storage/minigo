@@ -56,6 +56,7 @@ func TestMinigoLocalTLSVerifiesDNSIdentityAndFollowsCertificateReload(t *testing
 	// GetCertificate serves the same rotating identity as the MinIO manager.
 	server.TLS.Certificates = nil
 	GlobalTransport = oldTransport.Clone()
+	GlobalTransport.DisableKeepAlives = true // Verify each rotated certificate on a new connection.
 	GlobalTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: x509.NewCertPool()}
 	GlobalTransport.TLSClientConfig.RootCAs.AddCert(current.Load().Leaf)
 	client := &http.Client{Transport: GlobalTransport}
@@ -72,7 +73,6 @@ func TestMinigoLocalTLSVerifiesDNSIdentityAndFollowsCertificateReload(t *testing
 	client.Transport = GlobalTransport
 	for _, names := range [][]string{{"objects.example.test"}, {"rotated.example.test"}, {"*.storage.example.test"}} {
 		current.Store(minigoTestCertificate(t, names, nil))
-		GlobalTransport.CloseIdleConnections()
 		response, err := client.Get(server.URL)
 		if err != nil {
 			t.Fatalf("valid configured identity %v failed on loopback: %v", names, err)
