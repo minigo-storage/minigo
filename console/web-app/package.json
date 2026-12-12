@@ -1,6 +1,6 @@
 {
   "name": "minigo-console",
-  "version": "3.0.4",
+  "version": "3.0.5",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -9,7 +9,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "node --experimental-transform-types --test tests-minigo/*.test.mjs",
+    "test": "node --test tests-minigo/*.test.mjs",
     "format": "prettier --write src/minigo vite.config.ts index.html"
   },
   "dependencies": {
@@ -25,7 +25,7 @@
   "devDependencies": {
     "@playwright/test": "^1.55.0",
     "@tailwindcss/vite": "^4.1.0",
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",

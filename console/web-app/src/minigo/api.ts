@@ -1,11 +1,12 @@
 export type Data = Record<string, any>;
 export class ApiError extends Error {
-  constructor(
-    message: string,
-    public status: number,
-    public code = "",
-  ) {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code = "") {
     super(message);
+    this.status = status;
+    this.code = code;
   }
 }
 export const base = new URL(document.baseURI).pathname.replace(/\/?$/, "/");

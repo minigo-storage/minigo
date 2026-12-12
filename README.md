@@ -16,8 +16,8 @@ for Linux amd64 and arm64. Docker selects the matching platform automatically:
 docker pull minigostorage/minigo:latest
 ```
 
-Versioned releases start at `3.0.0`; the current security release is available as
-`minigostorage/minigo:3.0.4`. Use the recorded image digest to pin a deployment. See
+The current release is [Minigo 3.0.5](docs/releases/3.0.5.md), available as
+`minigostorage/minigo:3.0.5`. Use the recorded image digest to pin a deployment. See
 [image publication](docs/publishing.md) for tags, checks and the release workflow.
 
 ## Contact and contributions
@@ -34,8 +34,10 @@ For security concerns, follow the [security policy](SECURITY.md).
 
 ## Build and run
 
-Requires Go (the scripts select Go 1.27.5), Node.js 24.24.0 (`.nvmrc`), npm, Git, Make and Docker
-with Buildx/Compose. First builds need network access for pinned Go/npm modules,
+Building from source requires Go (the scripts select Go 1.27.5), Node.js 26.15.0
+(`.nvmrc`), npm, Git, Make and Docker with Buildx/Compose. Run `nvm use` from the
+repository root if you use nvm. Node.js is only needed to build and test the
+console. First builds need network access for pinned Go/npm modules,
 the digest-pinned Alpine base, and current OS security packages. No MinIO image
 registry or discontinued binary download is needed to build Minigo.
 
