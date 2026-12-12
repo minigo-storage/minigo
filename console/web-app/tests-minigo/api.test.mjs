@@ -5,7 +5,17 @@ global.window = {
   location: { origin: "https://storage.example.test" },
   dispatchEvent() {},
 };
-const { url, api, can, setAnonymous } = await import("../src/minigo/api.ts");
+const { url, api, can, setAnonymous, ApiError } =
+  await import("../src/minigo/api.ts");
+
+test("API errors retain their status and default to an empty service code", () => {
+  const error = new ApiError("Access denied", 403);
+  assert.ok(error instanceof Error);
+  assert.equal(error.message, "Access denied");
+  assert.equal(error.status, 403);
+  assert.equal(error.code, "");
+});
+
 test("API paths preserve reverse proxy subpaths and encode Unicode object keys exactly", () => {
   const target = new URL(
     url("/buckets/reports/objects", {

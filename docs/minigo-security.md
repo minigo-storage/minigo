@@ -54,7 +54,7 @@ including unfixed findings. One scanner entry needs explicit interpretation:
   Keep the raw finding and the regression evidence; do not treat a renamed
   module or hidden finding as remediation.
 
-The console build pins Node.js 24.24.0. The install script verifies the
+The console build pins Node.js 26.15.0. The install script verifies the
 picomatch parser checksum and disables repeated extglobs. GitHub withdrew
 [GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf).
 The production and full lockfile audits must both pass.
@@ -91,7 +91,7 @@ docker run --user 1000:1000 --read-only --cap-drop ALL \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
   -e HOME=/tmp -e MINIO_UPDATE=off \
   -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD \
-  -v minigo-data:/data minigostorage/minigo:3.0.4 \
+  -v minigo-data:/data minigostorage/minigo:3.0.5 \
   server /data --certs-dir /tmp/certs --console-address :9001
 ```
 
