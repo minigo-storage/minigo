@@ -40,7 +40,7 @@ behavior and are only test oracles.
 complete frontend lockfile. The inherited Go dependency graph was updated,
 including networking/cryptography, gRPC, telemetry, MQTT, AMQP, Thrift and other
 flagged libraries. Both the server and bundled `mc` use this patched graph and
-Go 1.27.4. No new production Go library was added for the console API extensions.
+Go 1.27.5. No new production Go library was added for the console API extensions.
 
 `make image-security` runs locally only for focused security updates, retains full
 image reports and SBOMs, and fails on unassessed findings. It refuses GitHub
@@ -54,11 +54,10 @@ including unfixed findings. One scanner entry needs explicit interpretation:
   Keep the raw finding and the regression evidence; do not treat a renamed
   module or hidden finding as remediation.
 
-The console build pins Node.js 24.22.3. Its picomatch dependency has no upstream
-release addressing GHSA-fc5q-39xc-vjpf. The install script verifies the parser
-checksum and disables repeated extglobs before regex compilation. The complete
-lockfile audit checks this guard and the exact advisory and dependency paths.
-The production dependency audit runs separately and must pass.
+The console build pins Node.js 24.24.0. The install script verifies the
+picomatch parser checksum and disables repeated extglobs. GitHub withdrew
+[GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf).
+The production and full lockfile audits must both pass.
 
 Scan results are time-specific, not a security warranty. Changes to these
 assessments require renewed source/reachability review. Public exposure, external
@@ -92,7 +91,7 @@ docker run --user 1000:1000 --read-only --cap-drop ALL \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
   -e HOME=/tmp -e MINIO_UPDATE=off \
   -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD \
-  -v minigo-data:/data minigostorage/minigo:3.0.3 \
+  -v minigo-data:/data minigostorage/minigo:3.0.4 \
   server /data --certs-dir /tmp/certs --console-address :9001
 ```
 
