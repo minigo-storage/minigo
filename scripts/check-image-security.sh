@@ -7,7 +7,7 @@ if [ "${GITHUB_ACTIONS:-false}" = true ]; then
 fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
-export GOTOOLCHAIN=${GOTOOLCHAIN:-go1.27.4}
+export GOTOOLCHAIN=${GOTOOLCHAIN:-go1.27.5}
 export CGO_ENABLED=0
 mkdir -p "${MINIGO_SCAN_DIR:-dist/security}"
 report_dir=$(cd "${MINIGO_SCAN_DIR:-dist/security}" && pwd)
