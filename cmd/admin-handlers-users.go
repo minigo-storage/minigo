@@ -529,6 +529,31 @@ func (a adminAPIHandlers) AddUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize conditional creates with ordinary admin writes. Check storage
+	// on a cache miss since another node may have just committed the name.
+	lk := objectAPI.NewNSLock(minioMetaBucket, "iam-create/user/"+accessKey)
+	lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+	if err != nil {
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+		return
+	}
+	defer lk.Unlock(lkctx)
+	ctx = lkctx.Context()
+	if r.Header.Get("If-None-Match") == "*" {
+		_, exists = globalIAMSys.store.GetUser(accessKey)
+		if !exists {
+			err = globalIAMSys.store.loadUser(ctx, accessKey, regUser, make(map[string]UserIdentity))
+			exists = err == nil
+			if err != nil && !errors.Is(err, errNoSuchUser) {
+				writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+				return
+			}
+		}
+		if exists {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+			return
+		}
+	}
 	updatedAt, err := globalIAMSys.CreateUser(ctx, accessKey, ureq)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -1741,6 +1766,31 @@ func (a adminAPIHandlers) AddCannedPolicy(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Serialize conditional creates with ordinary admin writes. Check storage
+	// on a cache miss since another node may have just committed the name.
+	lk := objectAPI.NewNSLock(minioMetaBucket, "iam-create/policy/"+policyName)
+	lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+	if err != nil {
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+		return
+	}
+	defer lk.Unlock(lkctx)
+	ctx = lkctx.Context()
+	if r.Header.Get("If-None-Match") == "*" {
+		_, err = globalIAMSys.store.GetPolicyDoc(policyName)
+		if errors.Is(err, errNoSuchPolicy) {
+			err = globalIAMSys.store.loadPolicyDoc(ctx, policyName, make(map[string]PolicyDoc))
+		}
+		if err != nil && !errors.Is(err, errNoSuchPolicy) {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+			return
+		}
+		exists := err == nil
+		if exists {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+			return
+		}
+	}
 	updatedAt, err := globalIAMSys.SetPolicy(ctx, policyName, *iamPolicy)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)

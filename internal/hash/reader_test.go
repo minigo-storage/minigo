@@ -199,6 +199,9 @@ func TestHashReaderVerification(t *testing.T) {
 				t.Fatalf("Test %q: Initializing reader failed %s", testCase.desc, err)
 			}
 			_, err = io.Copy(io.Discard, r)
+			if err == nil && testCase.err != nil {
+				t.Fatalf("Test %q: expected %v, got nil", testCase.desc, testCase.err)
+			}
 			if err != nil {
 				if testCase.err == nil {
 					t.Errorf("Test %q; got unexpected error: %v", testCase.desc, err)

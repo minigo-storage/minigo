@@ -292,7 +292,7 @@ func setupGlobalMiddleware(handler http.Handler) http.Handler {
 	// add information to request context
 	next = ContextMiddleware(next)
 	// handle cookie or authorization header for session
-	next = AuthenticationMiddleware(next)
+	next = zipFormMiddleware(AuthenticationMiddleware(next))
 	// handle debug logging
 	next = DebugLogMiddleware(next)
 

@@ -372,6 +372,15 @@ func triggerExpiryAndRepl(ctx context.Context, o listPathOptions, obj metaCacheE
 	return skip
 }
 
+// Keep full blocks of read-ahead for bulk scans, but avoid allocating two
+// 5,000-entry queues for a small page. On-disk block boundaries are unchanged.
+func listingQueueSize(limit int) int {
+	if limit > 0 && limit <= 512 {
+		return max(128, limit)
+	}
+	return metacacheBlockSize
+}
+
 func (z *erasureServerPools) listAndSave(ctx context.Context, o *listPathOptions) (entries metaCacheEntriesSorted, err error) {
 	// Use ID as the object name...
 	o.pool = z.getAvailablePoolIdx(ctx, minioMetaBucket, o.ID, 10<<20)
@@ -388,8 +397,8 @@ func (z *erasureServerPools) listAndSave(ctx context.Context, o *listPathOptions
 
 	// Disconnect from call above, but cancel on exit.
 	listCtx, cancel := context.WithCancel(GlobalContext)
-	saveCh := make(chan metaCacheEntry, metacacheBlockSize)
-	inCh := make(chan metaCacheEntry, metacacheBlockSize)
+	saveCh := make(chan metaCacheEntry, listingQueueSize(o.Limit))
+	inCh := make(chan metaCacheEntry, listingQueueSize(o.Limit))
 	outCh := make(chan metaCacheEntry, o.Limit)
 
 	filteredResults := o.gatherResults(ctx, outCh)

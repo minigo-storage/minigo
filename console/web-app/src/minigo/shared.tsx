@@ -26,6 +26,7 @@ export function useData<T = Data>(
   const key = JSON.stringify(query);
   useEffect(() => {
     let alive = true;
+    const controller = new AbortController();
     setError("");
     setErrorCode("");
     setLoading(true);
@@ -34,7 +35,7 @@ export function useData<T = Data>(
       setLoading(false);
       return;
     }
-    api<T>(path, "GET", undefined, JSON.parse(key || "{}"))
+    api<T>(path, "GET", undefined, JSON.parse(key || "{}"), controller.signal)
       .then((d) => {
         if (alive) setData(d);
       })
@@ -49,6 +50,7 @@ export function useData<T = Data>(
       });
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [path, key, revision]);
   return { data, error, errorCode, loading };

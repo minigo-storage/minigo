@@ -120,3 +120,44 @@ test("missing configuration codes remain distinguishable from a missing bucket",
     (e) => e.code === "NoSuchBucket",
   );
 });
+
+test("folder uploads cap concurrency, keep duplicate keys ordered and report failed paths", async () => {
+  const { uploadFiles } = await import("../src/minigo/api.ts");
+  const files = ["a", "b", "c", "d", "e", "a", "f"].map((name, i) => ({
+    name,
+    webkitRelativePath: "dir/" + name,
+    position: i,
+  }));
+  const active = new Set(),
+    order = [],
+    progress = [];
+  let peak = 0;
+  const failures = await uploadFiles(
+    files,
+    "prefix/",
+    async (file, key) => {
+      assert.ok(!active.has(key));
+      active.add(key);
+      peak = Math.max(peak, active.size);
+      if (key === "prefix/dir/a") order.push(file.position);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active.delete(key);
+      if (key === "prefix/dir/e") throw new Error("unavailable");
+    },
+    (n) => progress.push(n),
+  );
+  assert.equal(peak, 4);
+  assert.deepEqual(order, [0, 5]);
+  assert.deepEqual(progress, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(failures, ["prefix/dir/e: unavailable"]);
+});
+
+test("formatting handles empty values and permission caches follow replaced grants", async () => {
+  const { bytes, date } = await import("../src/minigo/api.ts");
+  assert.equal(bytes(1024), "1 KB");
+  assert.equal(date("bad date"), "—");
+  const session = { permissions: { "arn:aws:s3:::example/*": ["s3:Get*"] } };
+  assert.ok(can(session, "s3:GetObject", "example/abc"));
+  session.permissions = {};
+  assert.ok(!can(session, "s3:GetObject", "example/abc"));
+});

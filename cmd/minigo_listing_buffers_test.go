@@ -56,13 +56,13 @@ func minigoListingBlocks(t *testing.T, queueSize, count int) []metacacheBlock {
 func TestMinigoListingBlocks(t *testing.T) {
 	for _, count := range []int{0, 1, 4999, 5000, 10001} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			minigoListingBlocks(t, metacacheBlockSize, count)
+			minigoListingBlocks(t, listingQueueSize(100), count)
 		})
 	}
 }
 
 func TestMinigoListingBlockErrorDrainsQueue(t *testing.T) {
-	in := make(chan metaCacheEntry, metacacheBlockSize)
+	in := make(chan metaCacheEntry, listingQueueSize(100))
 	want := errors.New("metacache destination unavailable")
 	w := newMetacacheBlockWriter(in, func(*metacacheBlock) error { return want })
 	done := make(chan error, 1)
@@ -86,7 +86,7 @@ func TestMinigoListingBlockErrorDrainsQueue(t *testing.T) {
 func TestMinigoListingCanceledResultsDrainQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	o := listPathOptions{Limit: 1, Recursive: true, IncludeDirectories: true}
-	in := make(chan metaCacheEntry, metacacheBlockSize)
+	in := make(chan metaCacheEntry, listingQueueSize(100))
 	results := o.gatherResults(ctx, in)
 	cancel()
 	if _, err := results(); !errors.Is(err, context.Canceled) {
@@ -131,8 +131,8 @@ func BenchmarkMinigoListingPipeline(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				in := make(chan metaCacheEntry, metacacheBlockSize)
-				save := make(chan metaCacheEntry, metacacheBlockSize)
+				in := make(chan metaCacheEntry, listingQueueSize(test.limit))
+				save := make(chan metaCacheEntry, listingQueueSize(test.limit))
 				w := newMetacacheBlockWriter(save, func(*metacacheBlock) error { return nil })
 				go func() {
 					for _, entry := range entries {

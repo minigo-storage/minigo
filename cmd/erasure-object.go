@@ -384,7 +384,7 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 				checksumInfo.Algorithm, checksumInfo.Hash, erasure.ShardSize())
 
 			// Prefer local disks
-			prefer[index] = disk.Hostname() == ""
+			prefer[index] = disk.IsLocal()
 		}
 
 		written, err := erasure.Decode(ctx, writer, readers, partOffset, partLength, partSize, prefer)

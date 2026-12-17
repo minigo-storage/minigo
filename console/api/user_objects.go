@@ -19,11 +19,13 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -55,6 +57,9 @@ const (
 func registerObjectsHandlers(api *operations.ConsoleAPI) {
 	// list objects
 	api.ObjectListObjectsHandler = objectApi.ListObjectsHandlerFunc(func(params objectApi.ListObjectsParams, session *models.Principal) middleware.Responder {
+		if params.HTTPRequest.URL.Query().Get("paged") == "true" {
+			return listObjectPage(params, session)
+		}
 		resp, err := getListObjectsResponse(session, params)
 		if err != nil {
 			return objectApi.NewListObjectsDefault(err.Code).WithPayload(err.APIError)
@@ -86,7 +91,7 @@ func registerObjectsHandlers(api *operations.ConsoleAPI) {
 		var resp middleware.Responder
 		var err *CodedAPIError
 
-		if isFolder {
+		if isFolder && (params.VersionID == nil || *params.VersionID == "") {
 			resp, err = getDownloadFolderResponse(session, params)
 		} else {
 			resp, err = getDownloadObjectResponse(session, params)
@@ -147,6 +152,9 @@ func registerObjectsHandlers(api *operations.ConsoleAPI) {
 	})
 	// Metadata in object
 	api.ObjectGetObjectMetadataHandler = objectApi.GetObjectMetadataHandlerFunc(func(params objectApi.GetObjectMetadataParams, session *models.Principal) middleware.Responder {
+		if params.HTTPRequest.URL.Query().Get("details") == "true" {
+			return objectDetails(session, params)
+		}
 		resp, err := getObjectMetadataResponse(session, params)
 		if err != nil {
 			return objectApi.NewGetObjectMetadataDefault(err.Code).WithPayload(err.APIError)
@@ -236,7 +244,15 @@ func listBucketObjects(listOpts ListObjectsOpts) ([]*models.BucketObject, error)
 		opts.MaxKeys = int(*listOpts.limit)
 	}
 	var totalObjs int32
-	for lsObj := range listOpts.client.listObjects(listOpts.ctx, listOpts.bucketName, opts) {
+	ctx, cancel := context.WithCancel(listOpts.ctx)
+	stream := listOpts.client.listObjects(ctx, listOpts.bucketName, opts)
+	// The SDK may be blocked sending a page when the limit is reached.
+	defer func() {
+		cancel()
+		for range stream {
+		}
+	}()
+	for lsObj := range stream {
 		if lsObj.Err != nil {
 			return nil, lsObj.Err
 		}
@@ -254,7 +270,7 @@ func listBucketObjects(listOpts ListObjectsOpts) ([]*models.BucketObject, error)
 			Etag:           lsObj.ETag,
 		}
 		// only if single object with or without versions; get legalhold, retention and tags
-		if !lsObj.IsDeleteMarker && listOpts.prefix != "" && !strings.HasSuffix(listOpts.prefix, "/") {
+		if !lsObj.IsDeleteMarker && lsObj.Key == listOpts.prefix && listOpts.prefix != "" && !strings.HasSuffix(listOpts.prefix, "/") {
 			// Add Legal Hold Status if available
 			legalHoldStatus, err := listOpts.client.getObjectLegalHold(listOpts.ctx, listOpts.bucketName, lsObj.Key, minio.GetObjectLegalHoldOptions{VersionID: lsObj.VersionID})
 			if err != nil {
@@ -293,7 +309,7 @@ func listBucketObjects(listOpts ListObjectsOpts) ([]*models.BucketObject, error)
 			}
 		}
 	}
-	return objects, nil
+	return objects, listOpts.ctx.Err()
 }
 
 type httpRange struct {
@@ -481,228 +497,116 @@ func getDownloadObjectResponse(session *models.Principal, params objectApi.Downl
 }
 
 func getDownloadFolderResponse(session *models.Principal, params objectApi.DownloadObjectParams) (middleware.Responder, *CodedAPIError) {
-	ctx := params.HTTPRequest.Context()
-	mClient, err := newMinioClient(session, getClientIP(params.HTTPRequest))
+	folder := path.Base(params.Prefix)
+	return zipDownload(session, params.HTTPRequest, params.BucketName, folder, []string{params.Prefix})
+}
 
-	folders := strings.Split(params.Prefix, "/")
+func getMultipleFilesDownloadResponse(session *models.Principal, params objectApi.DownloadMultipleObjectsParams) (middleware.Responder, *CodedAPIError) {
+	return zipDownload(session, params.HTTPRequest, params.BucketName, "selected_files_"+time.Now().UTC().Format("20060102T150405Z"), params.ObjectList)
+}
 
+type zipResponse struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *zipResponse) Write(b []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(b)
+}
+
+func zipDownload(session *models.Principal, req *http.Request, bucket, filename string, keys []string) (middleware.Responder, *CodedAPIError) {
+	ctx := req.Context()
+	client, err := newMinioClient(session, getClientIP(req))
 	if err != nil {
 		return nil, ErrorWithContext(ctx, err)
 	}
-	minioClient := minioClient{client: mClient}
-	objects, err := listBucketObjects(ListObjectsOpts{
-		ctx:          ctx,
-		client:       minioClient,
-		bucketName:   params.BucketName,
-		prefix:       params.Prefix,
-		recursive:    true,
-		withVersions: false,
-		withMetadata: false,
-	})
-	if err != nil {
-		return nil, ErrorWithContext(ctx, err)
-	}
-
-	resp, pw := io.Pipe()
-	// Create file async
-	go func() {
-		defer pw.Close()
-		zipw := zip.NewWriter(pw)
-		var folder string
-		if len(folders) > 1 {
-			folder = folders[len(folders)-2]
-		}
-		defer zipw.Close()
-
-		for i, obj := range objects {
-			name := folder + objects[i].Name[len(params.Prefix)-1:]
-			object, err := mClient.GetObject(ctx, params.BucketName, obj.Name, minio.GetObjectOptions{})
-			if err != nil {
-				// Ignore errors, move to next
-				continue
-			}
-			modified, _ := time.Parse(time.RFC3339, obj.LastModified)
-			f, err := zipw.CreateHeader(&zip.FileHeader{
-				Name:     name,
-				NonUTF8:  false,
-				Method:   zip.Deflate,
-				Modified: modified,
-			})
-			if err != nil {
-				object.Close()
-				// Ignore errors, move to next
-				continue
-			}
-
-			_, err = io.Copy(f, object)
-			object.Close()
-			if err != nil {
-				// We have a partial object, report error.
-				pw.CloseWithError(err)
-				return
-			}
-		}
-	}()
-
 	return middleware.ResponderFunc(func(rw http.ResponseWriter, _ runtime.Producer) {
-		defer resp.Close()
-
-		// indicate it's a download / inline content to the browser, and the size of the object
-		var filename string
-		prefixElements := strings.Split(params.Prefix, "/")
-		if len(prefixElements) > 0 {
-			if prefixElements[len(prefixElements)-1] == "" {
-				filename = prefixElements[len(prefixElements)-2]
-			} else {
-				filename = prefixElements[len(prefixElements)-1]
+		w := &zipResponse{ResponseWriter: rw}
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", url.PathEscape(filename)+".zip"))
+		w.Header().Set("Content-Type", "application/zip")
+		if err := writeObjectZip(ctx, w, client, bucket, keys); err != nil {
+			ErrorWithContext(ctx, err)
+			// Never finalize an incomplete archive or send a successful EOF.
+			if w.started {
+				panic(http.ErrAbortHandler)
 			}
-		}
-		escapedName := url.PathEscape(filename)
-
-		rw.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.zip\"", escapedName))
-		rw.Header().Set("Content-Type", "application/zip")
-
-		// Copy the stream
-		_, err := io.Copy(rw, resp)
-		if err != nil {
-			ErrorWithContext(ctx, fmt.Errorf("unable to write all the requested data: %v", err))
-			// You can't change headers after you already started writing the body.
-			// Handle incomplete write in client.
-			return
+			w.Header().Del("Content-Disposition")
+			w.Header().Del("Content-Type")
+			http.Error(w, "ZIP download failed. A selected object could not be read.", http.StatusBadGateway)
 		}
 	}), nil
 }
 
-func getMultipleFilesDownloadResponse(session *models.Principal, params objectApi.DownloadMultipleObjectsParams) (middleware.Responder, *CodedAPIError) {
-	ctx := params.HTTPRequest.Context()
-	mClient, err := newMinioClient(session, getClientIP(params.HTTPRequest))
-	if err != nil {
-		return nil, ErrorWithContext(ctx, err)
-	}
-	minioClient := minioClient{client: mClient}
-
-	resp, pw := io.Pipe()
-	// Create file async
-	go func() {
-		defer pw.Close()
-		zipw := zip.NewWriter(pw)
-		defer zipw.Close()
-
-		addToZip := func(name string, modified time.Time) (io.Writer, error) {
-			f, err := zipw.CreateHeader(&zip.FileHeader{
-				Name:     name,
-				NonUTF8:  false,
-				Method:   zip.Deflate,
-				Modified: modified,
-			})
-			return f, err
+func writeObjectZip(ctx context.Context, w io.Writer, c *minio.Client, bucket string, keys []string) error {
+	zw := zip.NewWriter(w)
+	add := func(key, name string, info *minio.ObjectInfo) (err error) {
+		obj, err := c.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+		if err != nil {
+			return err
 		}
-
-		for _, dObj := range params.ObjectList {
-			// if a prefix is selected, list and add objects recursively
-			// the prefixes are not base64 encoded.
-			if strings.HasSuffix(dObj, "/") {
-				prefix := dObj
-
-				folders := strings.Split(prefix, "/")
-
-				var folder string
-				if len(folders) > 1 {
-					folder = folders[len(folders)-2]
-				}
-
-				objects, err := listBucketObjects(ListObjectsOpts{
-					ctx:          ctx,
-					client:       minioClient,
-					bucketName:   params.BucketName,
-					prefix:       prefix,
-					recursive:    true,
-					withVersions: false,
-					withMetadata: false,
-				})
-				if err != nil {
-					pw.CloseWithError(err)
-				}
-
-				for i, obj := range objects {
-					name := folder + objects[i].Name[len(prefix)-1:]
-
-					object, err := mClient.GetObject(ctx, params.BucketName, obj.Name, minio.GetObjectOptions{})
-					if err != nil {
-						// Ignore errors, move to next
-						continue
-					}
-
-					modified, _ := time.Parse(time.RFC3339, obj.LastModified)
-					f, err := addToZip(name, modified)
-					if err != nil {
-						object.Close()
-						// Ignore errors, move to next
-						continue
-					}
-
-					_, err = io.Copy(f, object)
-					object.Close()
-					if err != nil {
-						// We have a partial object, report error.
-						pw.CloseWithError(err)
-						return
-					}
-				}
-
-			} else {
-				object, err := mClient.GetObject(ctx, params.BucketName, dObj, minio.GetObjectOptions{})
-				if err != nil {
-					// Ignore errors, move to next
-					continue
-				}
-
-				// add selected individual object
-				objectData, err := object.Stat()
-				if err != nil {
-					// Ignore errors, move to next
-					continue
-				}
-
-				prefixes := strings.Split(dObj, "/")
-				// truncate upper level prefixes to make the download as flat at the current level.
-				objectName := prefixes[len(prefixes)-1]
-				f, err := addToZip(objectName, objectData.LastModified)
-				if err != nil {
-					object.Close()
-					// Ignore errors, move to next
-					continue
-				}
-
-				_, err = io.Copy(f, object)
-				object.Close()
-				if err != nil {
-					// We have a partial object, report error.
-					pw.CloseWithError(err)
-					return
-				}
+		defer func() {
+			if closeErr := obj.Close(); err == nil {
+				err = closeErr
+			}
+		}()
+		if info == nil {
+			stat, err := obj.Stat()
+			if err != nil {
+				return err
+			}
+			info = &stat
+		}
+		out, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: info.LastModified})
+		if err != nil {
+			return err
+		}
+		if strings.HasSuffix(name, "/") && info.Size == 0 {
+			return nil
+		}
+		n, err := io.Copy(out, obj)
+		if err != nil {
+			return err
+		}
+		if n != info.Size {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	folder := func(prefix string) error {
+		lctx, cancel := context.WithCancel(ctx)
+		entries := c.ListObjects(lctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true})
+		defer func() {
+			cancel()
+			for range entries {
+			}
+		}()
+		found := false
+		for info := range entries {
+			if info.Err != nil {
+				return info.Err
+			}
+			found = true
+			name := path.Base(prefix) + "/" + strings.TrimPrefix(info.Key, prefix)
+			if err := add(info.Key, name, &info); err != nil {
+				return err
 			}
 		}
-	}()
-
-	return middleware.ResponderFunc(func(rw http.ResponseWriter, _ runtime.Producer) {
-		defer resp.Close()
-
-		// indicate it's a download / inline content to the browser, and the size of the object
-		fileName := "selected_files_" + strings.ReplaceAll(strings.ReplaceAll(time.Now().UTC().Format(time.RFC3339), ":", ""), "-", "")
-
-		rw.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.zip\"", fileName))
-		rw.Header().Set("Content-Type", "application/zip")
-
-		// Copy the stream
-		_, err := io.Copy(rw, resp)
-		if err != nil {
-			ErrorWithContext(ctx, fmt.Errorf("unable to write all the requested data: %v", err))
-			// You can't change headers after you already started writing the body.
-			// Handle incomplete write in client.
-			return
+		if !found {
+			return errors.New("selected folder is empty or no longer exists")
 		}
-	}), nil
+		return ctx.Err()
+	}
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/") {
+			if err := folder(key); err != nil {
+				return err
+			}
+		} else if err := add(key, path.Base(key), nil); err != nil {
+			return err
+		}
+	}
+	return zw.Close()
 }
 
 // getDeleteObjectResponse returns whether there was an error on deletion of object
@@ -737,9 +641,8 @@ func getDeleteObjectResponse(session *models.Principal, params objectApi.DeleteO
 		bypass = *params.Bypass
 	}
 
-	if allVersions && nonCurrentVersions {
-		err := errors.New("cannot set delete all versions and delete non-current versions flags at the same time")
-		return ErrorWithContext(ctx, err)
+	if err := validateDelete(params.Prefix, version, rec, allVersions, nonCurrentVersions); err != nil {
+		return invalidDelete(err)
 	}
 
 	err = deleteObjects(ctx, mcClient, params.BucketName, params.Prefix, version, rec, allVersions, nonCurrentVersions, bypass)
@@ -753,7 +656,6 @@ func getDeleteObjectResponse(session *models.Principal, params objectApi.DeleteO
 func getDeleteMultiplePathsResponse(session *models.Principal, params objectApi.DeleteMultipleObjectsParams) *CodedAPIError {
 	ctx, cancel := context.WithCancel(params.HTTPRequest.Context())
 	defer cancel()
-	var version string
 	var allVersions bool
 	var bypass bool
 	if params.AllVersions != nil {
@@ -762,11 +664,16 @@ func getDeleteMultiplePathsResponse(session *models.Principal, params objectApi.
 	if params.Bypass != nil {
 		bypass = *params.Bypass
 	}
-	for i := 0; i < len(params.Files); i++ {
-		if params.Files[i].VersionID != "" {
-			version = params.Files[i].VersionID
+	for _, file := range params.Files {
+		if file == nil {
+			return invalidDelete(errors.New("missing deletion target"))
 		}
-		prefix := params.Files[i].Path
+		if err := validateDelete(file.Path, file.VersionID, file.Recursive, allVersions, false); err != nil {
+			return invalidDelete(err)
+		}
+	}
+	for _, file := range params.Files {
+		prefix := file.Path
 		s3Client, err := newS3BucketClient(session, params.BucketName, prefix, getClientIP(params.HTTPRequest))
 		if err != nil {
 			return ErrorWithContext(ctx, err)
@@ -774,7 +681,7 @@ func getDeleteMultiplePathsResponse(session *models.Principal, params objectApi.
 		// create a mc S3Client interface implementation
 		// defining the client to be used
 		mcClient := mcClient{client: s3Client}
-		err = deleteObjects(ctx, mcClient, params.BucketName, params.Files[i].Path, version, params.Files[i].Recursive, allVersions, false, bypass)
+		err = deleteObjects(ctx, mcClient, params.BucketName, prefix, file.VersionID, file.Recursive, allVersions, false, bypass)
 		if err != nil {
 			return ErrorWithContext(ctx, err)
 		}
@@ -782,77 +689,81 @@ func getDeleteMultiplePathsResponse(session *models.Principal, params objectApi.
 	return nil
 }
 
-// deleteObjects deletes either a single object or multiple objects based on recursive flag
-func deleteObjects(ctx context.Context, client MCClient, bucket string, path string, versionID string, recursive, allVersions, nonCurrentVersionsOnly, bypass bool) error {
-	// Delete All non-Current versions only.
-	if nonCurrentVersionsOnly {
-		return deleteNonCurrentVersions(ctx, client, bypass)
-	}
-
-	if recursive || allVersions {
-		return deleteMultipleObjects(ctx, client, path, recursive, allVersions, bypass)
-	}
-
-	return deleteSingleObject(ctx, client, bucket, path, versionID, bypass)
+func invalidDelete(err error) *CodedAPIError {
+	return &CodedAPIError{Code: http.StatusBadRequest, APIError: &models.APIError{Message: ErrBadRequest.Error(), DetailedMessage: err.Error()}}
 }
 
-// Return standardized URL to be used to compare later.
-func getStandardizedURL(targetURL string) string {
-	return filepath.FromSlash(targetURL)
+func validateDelete(key, version string, recursive, all, older bool) error {
+	if key == "" {
+		return errors.New("an object or folder name is required")
+	}
+	if version != "" && (recursive || all || older) {
+		return errors.New("a specific version cannot be deleted with a recursive or multi-version operation")
+	}
+	if all && older {
+		return errors.New("cannot delete all versions and only non-current versions together")
+	}
+	if recursive && !strings.HasSuffix(key, "/") {
+		return errors.New("recursive deletion requires a folder prefix")
+	}
+	return nil
 }
 
-// deleteMultipleObjects uses listing before removal, it can list recursively or not,
-//
-//	Use cases:
-//	   * Remove objects recursively
-func deleteMultipleObjects(ctx context.Context, client MCClient, path string, recursive, allVersions, isBypass bool) error {
-	// Constants defined to make this code more readable
-	const (
-		isIncomplete   = false
-		isRemoveBucket = false
-		forceDelete    = false // Force delete not meant to be used by console UI.
-	)
-
-	listOpts := mc.ListOptions{
-		Recursive:         recursive,
-		Incomplete:        isIncomplete,
+func deleteObjects(ctx context.Context, client MCClient, bucket, path, versionID string, recursive, allVersions, nonCurrentVersionsOnly, bypass bool) error {
+	if err := validateDelete(path, versionID, recursive, allVersions, nonCurrentVersionsOnly); err != nil {
+		return err
+	}
+	if !recursive && !allVersions && !nonCurrentVersionsOnly {
+		return deleteSingleObject(ctx, client, bucket, path, versionID, bypass)
+	}
+	opts := mc.ListOptions{
+		Recursive:         recursive || nonCurrentVersionsOnly,
 		ShowDir:           mc.DirNone,
-		WithOlderVersions: allVersions,
-		WithDeleteMarkers: allVersions,
+		WithOlderVersions: allVersions || nonCurrentVersionsOnly,
+		WithDeleteMarkers: allVersions || nonCurrentVersionsOnly,
 	}
-
 	lctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	contentCh := make(chan *mc.ClientContent)
-
+	targets := make(chan *mc.ClientContent)
+	done := make(chan error, 1)
 	go func() {
-		defer close(contentCh)
-
-		for content := range client.list(lctx, listOpts) {
-			if content.Err != nil {
+		defer close(targets)
+		var listErr error
+		defer func() { done <- listErr }()
+		listed := client.list(lctx, opts)
+		for item := range listed {
+			if item.Err != nil {
+				listErr = item.Err.Cause
+				cancel()
+				for range listed {
+				}
+				return
+			}
+			key, ok := strings.CutPrefix(strings.TrimPrefix(item.URL.Path, "/"), bucket+"/")
+			if !ok || (key != path && !(strings.HasSuffix(path, "/") && strings.HasPrefix(key, path))) {
 				continue
 			}
-
-			if !strings.HasSuffix(getStandardizedURL(content.URL.Path), path) && !strings.HasSuffix(path, "/") {
+			if nonCurrentVersionsOnly && item.IsLatest {
 				continue
 			}
-
 			select {
-			case contentCh <- content:
+			case targets <- item:
 			case <-lctx.Done():
+				for range listed {
+				}
 				return
 			}
 		}
 	}()
-
-	for result := range client.remove(ctx, isIncomplete, isRemoveBucket, isBypass, forceDelete, contentCh) {
-		if result.Err != nil {
-			return result.Err.Cause
+	var removeErr error
+	for result := range client.remove(ctx, false, false, bypass, false, targets) {
+		if result.Err != nil && removeErr == nil {
+			removeErr = result.Err.Cause
+			cancel()
 		}
 	}
-
-	return nil
+	cancel()
+	return errors.Join(removeErr, <-done, ctx.Err())
 }
 
 func deleteSingleObject(ctx context.Context, client MCClient, bucket, object string, versionID string, isBypass bool) error {
@@ -870,47 +781,6 @@ func deleteSingleObject(ctx context.Context, client MCClient, bucket, object str
 			return result.Err.Cause
 		}
 	}
-	return nil
-}
-
-func deleteNonCurrentVersions(ctx context.Context, client MCClient, isBypass bool) error {
-	lctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	contentCh := make(chan *mc.ClientContent)
-
-	go func() {
-		defer close(contentCh)
-
-		// Get current object versions
-		for lsObj := range client.list(lctx, mc.ListOptions{
-			WithDeleteMarkers: true,
-			WithOlderVersions: true,
-			Recursive:         true,
-		}) {
-			if lsObj.Err != nil {
-				continue
-			}
-
-			if lsObj.IsLatest {
-				continue
-			}
-
-			// All non-current objects proceed to purge.
-			select {
-			case contentCh <- lsObj:
-			case <-lctx.Done():
-				return
-			}
-		}
-	}()
-
-	for result := range client.remove(ctx, false, false, isBypass, false, contentCh) {
-		if result.Err != nil {
-			return result.Err.Cause
-		}
-	}
-
 	return nil
 }
 
@@ -1113,6 +983,52 @@ func restoreObject(ctx context.Context, client MinioClient, bucketName, prefix, 
 }
 
 // Metadata Response from minio-go API
+// Resolve the current version with HEAD before reading mutable state. A failed
+// tag read must never be presented as an empty, editable set of tags.
+func objectDetails(session *models.Principal, params objectApi.GetObjectMetadataParams) middleware.Responder {
+	ctx := params.HTTPRequest.Context()
+	failure := func(err error) middleware.Responder {
+		e := ErrorWithContext(ctx, err)
+		return objectApi.NewGetObjectMetadataDefault(e.Code).WithPayload(e.APIError)
+	}
+	c, err := newMinioClient(session, getClientIP(params.HTTPRequest))
+	if err != nil {
+		return failure(err)
+	}
+	var version string
+	if params.VersionID != nil {
+		version = *params.VersionID
+	}
+	info, err := c.StatObject(ctx, params.BucketName, params.Prefix, minio.StatObjectOptions{VersionID: version})
+	if err != nil {
+		return failure(err)
+	}
+	if info.VersionID != "" {
+		version = info.VersionID
+	}
+	tags, err := c.GetObjectTagging(ctx, params.BucketName, params.Prefix, minio.GetObjectTaggingOptions{VersionID: version})
+	if version == "" {
+		version = "null"
+	}
+	detail := map[string]any{
+		"version_id":           version,
+		"objectMetadata":       info.Metadata,
+		"content_type":         info.ContentType,
+		"retention_mode":       info.Metadata.Get("X-Amz-Object-Lock-Mode"),
+		"retention_until_date": info.Metadata.Get("X-Amz-Object-Lock-Retain-Until-Date"),
+		"legal_hold_status":    info.Metadata.Get("X-Amz-Object-Lock-Legal-Hold"),
+	}
+	if err == nil && tags != nil {
+		detail["tags"] = tags.ToMap()
+	} else {
+		detail["tags_error"] = true
+	}
+	return middleware.ResponderFunc(func(w http.ResponseWriter, _ runtime.Producer) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(detail)
+	})
+}
+
 func getObjectMetadataResponse(session *models.Principal, params objectApi.GetObjectMetadataParams) (*models.Metadata, *CodedAPIError) {
 	ctx := params.HTTPRequest.Context()
 	mClient, err := newMinioClient(session, getClientIP(params.HTTPRequest))

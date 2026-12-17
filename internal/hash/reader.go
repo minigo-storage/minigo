@@ -52,9 +52,10 @@ type Reader struct {
 	contentSHA256 []byte
 
 	// Client-provided content checksum
-	contentHash   Checksum
-	contentHasher hash.Hash
-	disableMD5    bool
+	contentHash     Checksum
+	contentHasher   hash.Hash
+	disableMD5      bool
+	verifyMergedMD5 bool
 
 	// Server side computed checksum. In some cases, like CopyObject, a new checksum
 	// needs to be computed and saved on the destination object, but the client
@@ -146,7 +147,11 @@ func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex
 			return nil, SizeMismatch{Want: r.size, Got: size}
 		}
 
-		r.checksum = MD5
+		if len(MD5) != 0 && len(r.checksum) == 0 {
+			// The inner ETag reader was created without an expected digest.
+			r.checksum = MD5
+			r.verifyMergedMD5 = !r.disableMD5
+		}
 		if len(SHA256) != 0 {
 			r.contentSHA256 = SHA256
 			if r.sha256 == nil {
@@ -301,6 +306,11 @@ func (r *Reader) Read(p []byte) (int, error) {
 			}
 		}
 
+		if r.verifyMergedMD5 {
+			if sum := r.ETag(); !etag.Equal(sum, r.checksum) {
+				return n, BadDigest{ExpectedMD5: r.checksum.String(), CalculatedMD5: sum.String()}
+			}
+		}
 		var sha256Sum []byte
 		if r.sha256 != nil {
 			sha256Sum = r.sha256.Sum(nil)

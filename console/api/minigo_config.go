@@ -109,6 +109,11 @@ func minigoConfigUpdate(subsystem string, values map[string]string, allowed map[
 // Tokenize the server's key=value format without interpreting shell syntax.
 // In particular, keys mentioned inside a quoted comment are never exposed.
 func minigoParseConfig(data, subsystem string, allowed map[string]bool) (map[string]string, error) {
+	// SubsysInfo.WriteTo prepends one comment per environment override.
+	// These annotations are not settings and may contain quoted text.
+	for strings.HasPrefix(data, "# ") {
+		_, data, _ = strings.Cut(data, "\n")
+	}
 	var tokens []string
 	var token strings.Builder
 	var quote rune
