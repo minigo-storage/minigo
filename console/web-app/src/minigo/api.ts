@@ -26,6 +26,7 @@ export async function api<T = Data>(
   method = "GET",
   body?: unknown,
   query?: Data,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (method !== "GET" && !(body instanceof FormData))
@@ -33,6 +34,7 @@ export async function api<T = Data>(
   if (anonymous) headers["X-Anonymous"] = "1";
   const res = await fetch(url(path, query), {
     method,
+    signal,
     credentials: "same-origin",
     cache: "no-store",
     headers,
@@ -67,42 +69,98 @@ export async function api<T = Data>(
   }
   return data as T;
 }
+const compile = (pattern: string) =>
+  new RegExp(
+    "^" +
+      pattern
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*/g, ".*")
+        .replace(/\?/g, ".") +
+      "$",
+  );
+
+const rules = new WeakMap<
+  Data,
+  { name: string; resource: RegExp; actions: RegExp[] }[]
+>();
 export function can(session: Data, action: string, resource = "*") {
   if (session.anonymous)
     return ["s3:GetObject", "s3:ListBucket", "s3:PutObject"].includes(action);
   const target = resource.startsWith("arn:")
     ? resource
     : `arn:aws:s3:::${resource}`;
-  const glob = (pattern: string, value: string) =>
-    new RegExp(
-      "^" +
-        pattern
-          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-          .replace(/\*/g, ".*")
-          .replace(/\?/g, ".") +
-        "$",
-    ).test(value);
-  return Object.entries(session.permissions || {}).some(
-    ([name, grants]) =>
+
+  const permissions = session.permissions;
+  if (!permissions) return false;
+  let compiled = rules.get(permissions);
+  if (!compiled) {
+    compiled = Object.entries(permissions).map(([name, actions]) => ({
+      name,
+      resource: compile(name),
+      actions: (actions as string[]).map(compile),
+    }));
+    rules.set(permissions, compiled);
+  }
+  return compiled.some(
+    ({ name, resource: pattern, actions }) =>
       (resource === "*" ||
         (name === "console-ui" && action.startsWith("admin:")) ||
-        glob(name, target) ||
-        glob(name, `${target}/*`)) &&
-      (grants as string[]).some((x) => x === "*" || glob(x, action)),
+        pattern.test(target) ||
+        pattern.test(target + "/*")) &&
+      actions.some((item) => item.test(action)),
   );
 }
+const formats = [0, 1].map(
+  (maximumFractionDigits) =>
+    new Intl.NumberFormat(undefined, { maximumFractionDigits }),
+);
+const dateFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 export function bytes(n?: number) {
   if (n === undefined || n === null) return "—";
   if (!n) return "0 B";
   const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 5);
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: i ? 1 : 0 }).format(n / 1024 ** i)} ${["B", "KB", "MB", "GB", "TB", "PB"][i]}`;
+  return `${formats[i ? 1 : 0].format(n / 1024 ** i)} ${["B", "KB", "MB", "GB", "TB", "PB"][i]}`;
 }
 export function date(value?: string) {
-  return value
-    ? new Date(value).toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "short",
-      })
-    : "—";
+  if (!value) return "—";
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? "—" : dateFormat.format(d);
 }
+
+// One worker owns each key for the whole batch, so repeated keys retain
+// upload order while independent files can use concurrent connections.
+export async function uploadFiles(
+  files: File[],
+  prefix: string,
+  send: (file: File, key: string) => Promise<void>,
+  progress: (count: number) => void,
+) {
+  const groups = new Map<string, File[]>();
+  for (const file of files) {
+    const key = prefix + (file.webkitRelativePath || file.name);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(file);
+  }
+  const queue = groups.entries(),
+    failures: string[] = [];
+  let completed = 0;
+  async function worker() {
+    for (const [key, group] of queue) {
+      for (const file of group) {
+        try {
+          await send(file, key);
+        } catch (e) {
+          failures.push(key + ": " + (e as Error).message);
+        }
+        progress(++completed);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, groups.size) }, worker));
+  return failures;
+}
+
 export const enc = encodeURIComponent;

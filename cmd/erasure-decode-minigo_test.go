@@ -242,3 +242,45 @@ func BenchmarkMinigoErasureDecodeBuffers(b *testing.B) {
 		})
 	}
 }
+
+type minigoMissingDrive struct{}
+
+func (minigoMissingDrive) ReadAt([]byte, int64) (int, error) { return 0, errDiskNotFound }
+
+func TestMinigoMixedPreferredDrives(t *testing.T) {
+	minigoDecodePool(t)
+	e, data, shards := minigoDecodeFixture(t, 1<<20)
+	readers := func() []io.ReaderAt {
+		rd := minigoDecodeReaders(shards, false)
+		rd[4] = nil
+		rd[1] = minigoMissingDrive{}
+		return rd
+	}
+	for mask := 0; mask < 1<<len(shards); mask++ {
+		prefer := make([]bool, len(shards))
+		for i := range prefer {
+			prefer[i] = mask&(1<<i) != 0
+		}
+		p := newParallelReader(readers(), e, 0, int64(len(data)))
+		p.preferReaders(prefer)
+		seen := 0
+		for _, idx := range p.readerToBuf {
+			seen |= 1 << idx
+		}
+		p.Done()
+		if seen != 255 {
+			t.Fatalf("preference mask %08b lost shard: %v", mask, p.readerToBuf)
+		}
+	}
+	prefer := []bool{false, true, false, false, false, true, false, false}
+	var decoded, healed bytes.Buffer
+	n, err := e.Decode(t.Context(), &decoded, readers(), 0, int64(len(data)), int64(len(data)), prefer)
+	if err != nil || n != int64(len(data)) || !bytes.Equal(decoded.Bytes(), data) {
+		t.Fatalf("decode returned %d bytes, error %v, data mismatch", n, err)
+	}
+	writers := make([]io.Writer, len(shards))
+	writers[4] = &healed
+	if err = e.Heal(t.Context(), writers, readers(), int64(len(data)), prefer); err != nil || !bytes.Equal(healed.Bytes(), shards[4]) {
+		t.Fatalf("healed shard mismatch: %v", err)
+	}
+}

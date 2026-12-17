@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -176,7 +177,7 @@ func minigoWriteError(w http.ResponseWriter, err error) {
 		status = 401
 	case "NoSuchBucket", "NoSuchUser", "NoSuchGroup", "XMinioAdminNoSuchUser", "XMinioAdminNoSuchGroup", "XMinioAdminNoSuchPolicy", "NoSuchLifecycleConfiguration", "ReplicationConfigurationNotFoundError":
 		status = 404
-	case "BucketNotEmpty":
+	case "BucketNotEmpty", "PreconditionFailed":
 		status = 409
 	case "InvalidArgument", "InvalidRequest", "InvalidBucketName", "MalformedXML":
 		status = 400
@@ -202,6 +203,9 @@ func minigoWriteError(w http.ResponseWriter, err error) {
 	}
 	if status == 409 {
 		message = "The resource is not empty or conflicts with its current state."
+	}
+	if code == "PreconditionFailed" {
+		message = "This name already exists. Use Edit to change it."
 	}
 	if status == 405 || status == 501 {
 		message = "This operation is not supported by the storage server."
@@ -332,6 +336,16 @@ func minigoSafeUser(name string, u madmin.UserInfo) any {
 	return map[string]any{"accessKey": name, "status": u.Status, "policyName": u.PolicyName, "memberOf": u.MemberOf, "updatedAt": u.UpdatedAt}
 }
 
+// Each admin client is request-scoped. Carry the create precondition through
+// to the storage server, which can serialize writers across console instances.
+type createOnlyTransport struct{ http.RoundTripper }
+
+func (t createOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	req := r.Clone(r.Context())
+	req.Header.Set("If-None-Match", "*")
+	return t.RoundTripper.RoundTrip(req)
+}
+
 func minigoUsers(r *http.Request, admin *madmin.AdminClient, parts []string) (any, error) {
 	ctx := r.Context()
 	if len(parts) == 0 && r.Method == "GET" {
@@ -363,6 +377,7 @@ func minigoUsers(r *http.Request, admin *madmin.AdminClient, parts []string) (an
 		return minigoSafeUser(name, u), nil
 	case "PUT", "PATCH":
 		var body struct {
+			Replace   bool                 `json:"replace"`
 			SecretKey string               `json:"secretKey"`
 			Status    madmin.AccountStatus `json:"status"`
 		}
@@ -383,6 +398,9 @@ func minigoUsers(r *http.Request, admin *madmin.AdminClient, parts []string) (an
 		}
 		if body.SecretKey == "" {
 			return nil, minigoInvalid("A secret key is required.")
+		}
+		if !body.Replace {
+			admin.SetCustomTransport(createOnlyTransport{PrepareSTSClientTransport(utils.ClientIPFromContext(ctx))})
 		}
 		return nil, admin.SetUser(ctx, name, body.SecretKey, body.Status)
 	case "DELETE":
@@ -468,6 +486,7 @@ func minigoPolicies(r *http.Request, admin *madmin.AdminClient, parts []string) 
 		return map[string]any{"name": name, "document": json.RawMessage(policy)}, nil
 	case "PUT":
 		var body struct {
+			Replace  bool            `json:"replace"`
 			Document json.RawMessage `json:"document"`
 		}
 		if err := minigoDecode(r, &body); err != nil {
@@ -475,6 +494,9 @@ func minigoPolicies(r *http.Request, admin *madmin.AdminClient, parts []string) 
 		}
 		if len(body.Document) == 0 || body.Document[0] != '{' {
 			return nil, minigoInvalid("Document must be a policy JSON object.")
+		}
+		if !body.Replace {
+			admin.SetCustomTransport(createOnlyTransport{PrepareSTSClientTransport(utils.ClientIPFromContext(ctx))})
 		}
 		return nil, admin.AddCannedPolicy(ctx, name, body.Document)
 	case "DELETE":
@@ -577,4 +599,35 @@ func minigoBucketSettings(r *http.Request, client *minio.Client, parts []string)
 		return nil, minigoRouteError(true)
 	}
 	return nil, &minigoError{405, "MethodNotAllowed", "This route or method is not supported."}
+}
+
+// A native form lets the browser stream ZIPs directly to its download manager.
+// Normalize only this read-only route, before the usual authentication and
+// generated JSON validation. Never permit forms on mutation endpoints.
+func zipFormMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/buckets/") && strings.HasSuffix(r.URL.Path, "/objects/download-multiple") {
+			media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if media == "application/x-www-form-urlencoded" {
+				r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+				if err := r.ParseForm(); err != nil {
+					http.Error(w, "Invalid download selection", http.StatusBadRequest)
+					return
+				}
+				r.Header.Set("Content-Type", "application/json")
+				if err := minigoCheckRequest(r); err != nil {
+					minigoWriteError(w, err)
+					return
+				}
+				if r.PostForm.Get("anonymous") == "1" {
+					r.Header.Set("X-Anonymous", "1")
+				}
+				payload := r.PostForm.Get("objects")
+				r.Body = io.NopCloser(strings.NewReader(payload))
+				r.ContentLength = int64(len(payload))
+				r.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }

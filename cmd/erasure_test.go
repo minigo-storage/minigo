@@ -118,6 +118,9 @@ type erasureTestSetup struct {
 
 // Returns an initialized setup for erasure tests.
 func newErasureTestSetup(tb testing.TB, dataBlocks int, parityBlocks int, blockSize int64) (*erasureTestSetup, error) {
+	if globalBytePoolCap.Load() == nil {
+		minigoDecodePool(tb)
+	}
 	diskPaths := make([]string, dataBlocks+parityBlocks)
 	disks := make([]StorageAPI, len(diskPaths))
 	var err error

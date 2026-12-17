@@ -565,11 +565,12 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 			readers := make([]io.ReaderAt, len(latestDisks))
 			prefer := make([]bool, len(latestDisks))
 			checksumAlgo := erasureInfo.GetChecksumInfo(partNumber).Algorithm
+			thisPartErrs := shuffleCheckParts(dataErrsByPart[partIndex], latestMeta.Erasure.Distribution)
 			for i, disk := range latestDisks {
 				if disk == OfflineDisk {
 					continue
 				}
-				thisPartErrs := shuffleCheckParts(dataErrsByPart[partIndex], latestMeta.Erasure.Distribution)
+
 				if thisPartErrs[i] != checkPartSuccess {
 					continue
 				}
@@ -577,7 +578,7 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 				partPath := pathJoin(object, srcDataDir, fmt.Sprintf("part.%d", partNumber))
 				readers[i] = newBitrotReader(disk, copyPartsMetadata[i].Data, bucket, partPath, tillOffset, checksumAlgo,
 					checksumInfo.Hash, erasure.ShardSize())
-				prefer[i] = disk.Hostname() == ""
+				prefer[i] = disk.IsLocal()
 			}
 			writers := make([]io.Writer, len(outDatedDisks))
 			for i, disk := range outDatedDisks {

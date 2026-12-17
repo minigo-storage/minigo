@@ -196,7 +196,10 @@ export function Identity(
           ],
           confirm: name,
           run: (v) =>
-            api(path(name), "PUT", { document: JSON.parse(v.document) }),
+            api(path(name), "PUT", {
+              replace: true,
+              document: JSON.parse(v.document),
+            }),
           onSuccess: refresh,
         });
       } else if (isGroup) {
@@ -237,6 +240,7 @@ export function Identity(
           confirm: name,
           run: (v) =>
             api(path(name), "PUT", {
+              replace: true,
               secretKey: v.secretKey,
               status: detail.status,
             }),

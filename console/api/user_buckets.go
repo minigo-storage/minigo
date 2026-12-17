@@ -527,7 +527,10 @@ func getBucketRewindResponse(session *models.Principal, params bucketApi.GetBuck
 
 	for content := range mcClient.client.List(ctx, cmd.ListOptions{TimeRef: parsedDate, WithDeleteMarkers: true}) {
 		// build object name
-		name := strings.ReplaceAll(content.URL.Path, fmt.Sprintf("/%s/", params.BucketName), "")
+		if content.Err != nil {
+			return nil, ErrorWithContext(ctx, content.Err.Cause)
+		}
+		name := strings.TrimPrefix(content.URL.Path, fmt.Sprintf("/%s/", params.BucketName))
 
 		listElement := &models.RewindItem{
 			LastModified: content.Time.Format(time.RFC3339),

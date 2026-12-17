@@ -331,6 +331,10 @@ func TestMinigoBucketOperationsEnforceStorageAuthorization(t *testing.T) {
 
 func TestMinigoConfigAllowlistAndInjection(t *testing.T) {
 	allowed := map[string]bool{"requests_max": true, "cluster_deadline": true}
+	fromEnv, err := minigoParseConfig("# MINIO_API_REQUESTS_MAX=10000\n# MINIO_API_COMMENT=requests_max=999\napi requests_max=10", "api", allowed)
+	if err != nil || len(fromEnv) != 1 || fromEnv["requests_max"] != "10" {
+		t.Fatalf("environment comments: %v %v", fromEnv, err)
+	}
 	values, err := minigoParseConfig(`api requests_max=10 cluster_deadline="10s" secret_key="sensitive" comment="requests_max=secret"`, "api", allowed)
 	if err != nil {
 		t.Fatal(err)

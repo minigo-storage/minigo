@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -18,7 +18,7 @@ import {
   Clock3,
   Link2,
 } from "lucide-react";
-import { api, bytes, can, date, enc, type Data, url } from "./api";
+import { api, bytes, can, date, enc, type Data, uploadFiles, url } from "./api";
 import {
   Button,
   Input,
@@ -339,9 +339,52 @@ export function Buckets(a: Actions) {
     </>
   );
 }
+function useObjectPage(path: string, query: Data, revision = 0) {
+  const scope = JSON.stringify([path, query, revision]);
+  const [history, setHistory] = useState<{ scope: string; cursors: string[] }>({
+    scope,
+    cursors: [],
+  });
+  useEffect(() => {
+    setHistory((prev) =>
+      prev.scope === scope ? prev : { scope, cursors: [] },
+    );
+  }, [scope]);
+  const cursors = history.scope === scope ? history.cursors : [];
+  const page = useData(path, { ...query, cursor: cursors.at(-1) }, revision);
+  const next = page.data?.next_cursor;
+  return {
+    ...page,
+    controls: (
+      <>
+        {!!cursors.length && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page.loading}
+            onClick={() => setHistory({ scope, cursors: cursors.slice(0, -1) })}
+          >
+            Previous page
+          </Button>
+        )}
+        {!!next && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page.loading}
+            onClick={() => setHistory({ scope, cursors: [...cursors, next] })}
+          >
+            Next page
+          </Button>
+        )}
+      </>
+    ),
+    cursor: cursors.at(-1),
+  };
+}
+
 export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
   const [rev, setRev] = useState(0),
-    [limit, setLimit] = useState(500),
     [filter, setFilter] = useState(""),
     [versions, setVersions] = useState(false),
     [selected, setSelected] = useState<Data | null>(null),
@@ -352,20 +395,22 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
   const fileRef = useRef<HTMLInputElement>(null),
     folderRef = useRef<HTMLInputElement>(null);
   const route = `/buckets/${enc(a.bucket)}`;
-  const { data, error, loading } = useData(
+  const { data, error, loading, controls, cursor } = useObjectPage(
     rewind
       ? `${route}/rewind/${enc(new Date(rewind).toISOString())}`
       : `${route}/objects`,
-    { prefix: a.prefix, with_versions: versions, limit },
+    rewind
+      ? { prefix: a.prefix }
+      : { prefix: a.prefix, with_versions: versions, paged: true, limit: 500 },
     rev,
   );
   useEffect(() => {
     setChecked([]);
     setFilter("");
-    setLimit(500);
     setSelected(null);
-  }, [a.bucket, a.prefix]);
+  }, [a.bucket, a.prefix, rewind, versions, cursor, rev]);
   const objects: Data[] = data?.objects || [];
+  const chosen = useMemo(() => new Set(checked), [checked]);
   const visible = objects.filter((o) =>
     (o.name || "")
       .slice(a.prefix.length)
@@ -375,11 +420,22 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
   const location = (prefix: string) =>
     a.navigate(`/browser/${enc(a.bucket)}?prefix=${enc(prefix)}`);
   function remove(items: Data[]) {
-    const label =
-      items.length === 1 ? items[0].name : `${items.length} objects`;
+    if (
+      rewind ||
+      !items.length ||
+      (versions && items.some((o) => !o.version_id))
+    )
+      return;
+    const label = versions
+      ? items[0].name + " (version " + items[0].version_id + ")"
+      : items.length === 1
+        ? items[0].name
+        : `${items.length} objects`;
     a.edit({
       title: "Delete objects",
-      description: `Delete ${label}? Folder deletion also removes objects under that prefix. Versioned buckets retain prior versions unless a specific version is selected.`,
+      description: versions
+        ? "Permanently delete " + label + "? Other versions will be retained."
+        : `Delete ${label}? Folder deletion also removes objects under that prefix. Versioned buckets retain prior versions unless a specific version is selected.`,
       fields: [],
       danger: true,
       confirm: items.length === 1 ? items[0].name : "delete",
@@ -389,7 +445,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
           await api(`${route}/objects`, "DELETE", undefined, {
             prefix: o.name,
             version_id: versions ? o.version_id : undefined,
-            recursive: o.name.endsWith("/"),
+            recursive: !versions && o.name.endsWith("/"),
           });
       },
       onSuccess: () => {
@@ -400,19 +456,17 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
   }
   async function upload(files: File[]) {
     setTransferError("");
-    let failures: string[] = [];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i],
-        name = a.prefix + (file.webkitRelativePath || file.name);
-      setTransfer(`Uploading ${i + 1} of ${files.length} · ${file.name}`);
-      const form = new FormData();
-      form.append(String(file.size), file, file.name);
-      try {
-        await api(`${route}/objects/upload`, "POST", form, { prefix: name });
-      } catch (e) {
-        failures.push(`${name}: ${(e as Error).message}`);
-      }
-    }
+    setTransfer("Uploading…");
+    const failures = await uploadFiles(
+      files,
+      a.prefix,
+      async (file, name) => {
+        const form = new FormData();
+        form.append(String(file.size), file, file.name);
+        await api(route + "/objects/upload", "POST", form, { prefix: name });
+      },
+      (count) => setTransfer("Uploaded " + count + " of " + files.length),
+    );
     setTransfer("");
     setTransferError(failures.join("\n"));
     setRev((x) => x + 1);
@@ -420,35 +474,25 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
       `${files.length - failures.length} of ${files.length} files uploaded`,
     );
   }
-  async function downloadZip() {
-    setTransfer("Preparing ZIP download…");
+  function downloadZip() {
     setTransferError("");
-    try {
-      const response = await fetch(url(`${route}/objects/download-multiple`), {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          ...(a.session.anonymous ? { "X-Anonymous": "1" } : {}),
-        },
-        body: JSON.stringify(checked),
-      });
-      if (!response.ok)
-        throw new Error(
-          (await response.json()).message || "ZIP download failed",
-        );
-      const blob = await response.blob(),
-        link = document.createElement("a"),
-        blobURL = URL.createObjectURL(blob);
-      link.href = blobURL;
-      link.download = `${a.bucket}-objects.zip`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(blobURL), 60000);
-    } catch (e) {
-      setTransferError((e as Error).message);
-    } finally {
-      setTransfer("");
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = url(route + "/objects/download-multiple");
+    form.target = "minigo-download";
+    for (const [name, value] of Object.entries({
+      objects: JSON.stringify(checked),
+      anonymous: a.session.anonymous ? "1" : "0",
+    })) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      form.append(input);
     }
+    document.body.append(form);
+    form.submit();
+    form.remove();
   }
   function choose(files: FileList | null) {
     if (!files?.length) return;
@@ -468,6 +512,20 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
   }
   return (
     <>
+      <iframe
+        hidden
+        name="minigo-download"
+        title="ZIP download"
+        onLoad={(e) => {
+          try {
+            if (e.currentTarget.contentWindow?.location.href === "about:blank")
+              return;
+          } catch {}
+          setTransferError(
+            "ZIP download failed. Check access to the selected objects.",
+          );
+        }}
+      />
       <div className="breadcrumbs">
         <button onClick={() => a.navigate("/buckets")}>Buckets</button>
         <ChevronRight size={14} />
@@ -546,7 +604,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
             <Search size={16} />
             <Input
               aria-label="Filter objects"
-              placeholder="Filter loaded objects…"
+              placeholder="Filter this page…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
@@ -556,6 +614,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
               <input
                 type="checkbox"
                 checked={versions}
+                disabled={!!rewind}
                 onChange={(e) => {
                   setVersions(e.target.checked);
                   setChecked([]);
@@ -582,6 +641,9 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                   ],
                   submit: "View snapshot",
                   run: async (v) => {
+                    setChecked([]);
+                    setSelected(null);
+                    setVersions(false);
                     setRewind(v.date);
                   },
                 })
@@ -602,12 +664,20 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
         {rewind && (
           <div className="info-bar">
             Snapshot: {date(rewind)}{" "}
-            <Button variant="ghost" size="sm" onClick={() => setRewind("")}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setChecked([]);
+                setSelected(null);
+                setRewind("");
+              }}
+            >
               Return to current objects
             </Button>
           </div>
         )}
-        {checked.length > 0 && (
+        {!rewind && !versions && checked.length > 0 && (
           <div className="info-bar">
             <strong>{checked.length} selected</strong>
             <Button
@@ -619,7 +689,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                   title: "Download selected objects",
                   successMessage: false,
                   description:
-                    "Create a ZIP archive of the selected objects. Folders include their contents. Large archives use browser memory; use mc for very large transfers.",
+                    "Create a ZIP archive of the selected objects. Folders include their contents. The browser will save the archive as it downloads.",
                   fields: [],
                   submit: "Download ZIP",
                   run: async () => {
@@ -639,9 +709,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                   can(a.session, "s3:DeleteObject", `${a.bucket}/${name}`),
                 )
               }
-              onClick={() =>
-                remove(objects.filter((o) => checked.includes(o.name)))
-              }
+              onClick={() => remove(objects.filter((o) => chosen.has(o.name)))}
             >
               Delete selected
             </Button>
@@ -684,7 +752,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                         <input
                           aria-label={`Select ${o.name}`}
                           type="checkbox"
-                          checked={checked.includes(o.name)}
+                          checked={chosen.has(o.name)}
                           onChange={(e) =>
                             setChecked(
                               e.target.checked
@@ -699,7 +767,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                     <button
                       className="name-cell"
                       onClick={() =>
-                        o.name.endsWith("/") && !versions
+                        o.name.endsWith("/") && !o.version_id
                           ? location(o.name)
                           : setSelected(o)
                       }
@@ -731,7 +799,8 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                     <div className="row-actions">
                       {!o.name.endsWith("/") &&
                         !o.is_delete_marker &&
-                        !o.delete_flag && (
+                        !o.delete_flag &&
+                        (!rewind || !!o.version_id) && (
                           <Button asChild size="icon" variant="ghost">
                             <a
                               aria-label={`Download ${o.name}`}
@@ -775,6 +844,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
                           </Button>
                         )}
                       {!rewind &&
+                        (!versions || !!o.version_id) &&
                         can(
                           a.session,
                           versions
@@ -808,19 +878,8 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
           </Empty>
         )}
         <div className="table-footer">
-          <span>
-            {visible.length} objects shown
-            {objects.length >= limit ? " · More may be available" : ""}
-          </span>
-          {objects.length >= limit && !rewind && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setLimit((x) => x + 500)}
-            >
-              Load more
-            </Button>
-          )}
+          <span>{visible.length} objects shown</span>
+          {!rewind && controls}
         </div>
       </section>
       {selected && (
@@ -828,6 +887,7 @@ export function ObjectBrowser(a: Actions & { bucket: string; prefix: string }) {
           {...a}
           bucket={a.bucket}
           object={selected}
+          readOnly={!!rewind}
           close={() => setSelected(null)}
           refresh={() => {
             setRev((x) => x + 1);
@@ -842,6 +902,7 @@ function ObjectDetail(
   a: Actions & {
     bucket: string;
     object: Data;
+    readOnly: boolean;
     close: () => void;
     refresh: () => void;
   },
@@ -851,11 +912,14 @@ function ObjectDetail(
   const meta = useData(`${route}/metadata`, {
       prefix: o.name,
       versionID: o.version_id,
+      details: true,
     }),
-    versions = useData(route, {
+    versions = useObjectPage(route, {
       prefix: o.name,
       with_versions: true,
-      limit: 1000,
+      paged: true,
+      exact: true,
+      limit: 100,
     });
   const [share, setShare] = useState(""),
     [error, setError] = useState(""),
@@ -867,15 +931,11 @@ function ObjectDetail(
     },
     [imagePreview],
   );
-  const detail =
-    (versions.data?.objects || []).find(
-      (v: Data) =>
-        v.name === o.name &&
-        (o.version_id
-          ? v.version_id === o.version_id
-          : v.is_latest || !v.version_id),
-    ) || o;
-  const tags = detail.tags || detail.user_tags || {};
+  const detail = meta.data || {};
+  const version = detail.version_id || o.version_id;
+  const tags = detail.tags || {};
+  const readable =
+    !o.delete_flag && !o.is_delete_marker && (!a.readOnly || !!o.version_id);
   async function anonymousDownload(event: React.MouseEvent<HTMLAnchorElement>) {
     if (!a.session.anonymous) return;
     event.preventDefault();
@@ -906,30 +966,34 @@ function ObjectDetail(
         </DialogHeader>
         <ErrorBox message={error} />
         <div className="detail-actions">
-          <Button asChild variant="outline">
-            <a
-              href={url(`${route}/download`, {
-                prefix: o.name,
-                version_id: o.version_id,
-              })}
-              download
-              onClick={anonymousDownload}
-            >
-              <ArrowDownToLine size={16} />
-              Download
-            </a>
-          </Button>
+          {readable && (
+            <Button asChild variant="outline">
+              <a
+                href={url(`${route}/download`, {
+                  prefix: o.name,
+                  version_id: version,
+                })}
+                download
+                onClick={anonymousDownload}
+              >
+                <ArrowDownToLine size={16} />
+                Download
+              </a>
+            </Button>
+          )}
           <Button
             variant="outline"
+            disabled={!version || !readable}
             onClick={async () => {
               try {
+                if (!version) return;
                 const link = await api<string>(
                   `${route}/share`,
                   "GET",
                   undefined,
                   {
                     prefix: o.name,
-                    version_id: o.version_id || "null",
+                    version_id: version,
                     expires: "1h",
                   },
                 );
@@ -942,7 +1006,8 @@ function ObjectDetail(
             <Link2 size={16} />
             Share for 1 hour
           </Button>
-          {Number(o.size) <= 1048576 &&
+          {readable &&
+            Number(o.size) <= 1048576 &&
             /\.(txt|json|csv|md|log|xml|ya?ml)$/i.test(o.name) && (
               <Button
                 variant="outline"
@@ -951,7 +1016,7 @@ function ObjectDetail(
                     const response = await fetch(
                       url(`${route}/download`, {
                         prefix: o.name,
-                        version_id: o.version_id,
+                        version_id: version,
                       }),
                       {
                         credentials: "same-origin",
@@ -986,7 +1051,8 @@ function ObjectDetail(
           </div>
         )}
         {preview && <pre className="code-preview">{preview}</pre>}
-        {Number(o.size) <= 20971520 &&
+        {readable &&
+          Number(o.size) <= 20971520 &&
           /\.(png|jpe?g|webp|gif|avif)$/i.test(o.name) && (
             <Button
               variant="outline"
@@ -995,7 +1061,7 @@ function ObjectDetail(
                   const response = await fetch(
                     url(`${route}/download`, {
                       prefix: o.name,
-                      version_id: o.version_id,
+                      version_id: version,
                     }),
                     {
                       credentials: "same-origin",
@@ -1032,11 +1098,11 @@ function ObjectDetail(
           </div>
           <div>
             <small>Content type</small>
-            <strong>{o.content_type || "—"}</strong>
+            <strong>{detail.content_type || o.content_type || "—"}</strong>
           </div>
           <div>
             <small>Version</small>
-            <code>{o.version_id || "Unversioned"}</code>
+            <code>{version === "null" ? "Unversioned" : version || "—"}</code>
           </div>
         </div>
         {(detail.retention_mode || detail.legal_hold_status) && (
@@ -1070,12 +1136,16 @@ function ObjectDetail(
         )}
         <div className="panel-title p-0">
           <h3 className="section-label">Tags</h3>
-          {can(a.session, "s3:PutObjectTagging", `${a.bucket}/${o.name}`) &&
+          {detail.tags_error && (
+            <ErrorBox message="Could not read object tags." />
+          )}
+          {!a.readOnly &&
+            can(a.session, "s3:PutObjectTagging", `${a.bucket}/${o.name}`) &&
             can(a.session, "s3:GetObjectTagging", `${a.bucket}/${o.name}`) && (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={versions.loading || !!versions.error}
+                disabled={!version || !detail.tags || !!meta.error}
                 onClick={() =>
                   a.edit({
                     title: "Edit object tags",
@@ -1094,7 +1164,7 @@ function ObjectDetail(
                         `${route}/tags`,
                         "PUT",
                         { tags: JSON.parse(v.tags) },
-                        { prefix: o.name, version_id: o.version_id || "null" },
+                        { prefix: o.name, version_id: version },
                       ),
                     onSuccess: a.refresh,
                   })
@@ -1110,7 +1180,10 @@ function ObjectDetail(
               {k}: {String(v)}
             </Badge>
           ))}
-          {!Object.keys(tags).length && <p className="muted">No tags</p>}
+          {!detail.tags_error &&
+            !meta.loading &&
+            !meta.error &&
+            !Object.keys(tags).length && <p className="muted">No tags</p>}
         </div>
         <h3 className="section-label">Version history</h3>
         <ErrorBox message={versions.error} />
@@ -1130,7 +1203,8 @@ function ObjectDetail(
                       {v.is_delete_marker ? " · Delete marker" : ""}
                     </code>
                   </div>
-                  {v.version_id &&
+                  {!a.readOnly &&
+                    v.version_id &&
                     !v.is_latest &&
                     !v.is_delete_marker &&
                     can(a.session, "s3:PutObject", `${a.bucket}/${o.name}`) && (
@@ -1158,6 +1232,7 @@ function ObjectDetail(
                     )}
                 </div>
               ))}
+            {versions.controls}
           </div>
         )}
       </DialogContent>

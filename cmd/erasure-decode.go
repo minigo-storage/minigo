@@ -31,7 +31,6 @@ import (
 // Reads in parallel from readers.
 type parallelReader struct {
 	readers       []io.ReaderAt
-	orgReaders    []io.ReaderAt
 	dataBlocks    int
 	offset        int64
 	shardSize     int64
@@ -65,7 +64,6 @@ func newParallelReader(readers []io.ReaderAt, e Erasure, offset, totalLength int
 
 	return &parallelReader{
 		readers:       readers,
-		orgReaders:    readers,
 		dataBlocks:    e.dataBlocks,
 		offset:        (offset / e.blockSize) * e.ShardSize(),
 		shardSize:     e.ShardSize(),
@@ -87,13 +85,11 @@ func (p *parallelReader) Done() {
 // preferReaders can mark readers as preferred.
 // These will be chosen before others.
 func (p *parallelReader) preferReaders(prefer []bool) {
-	if len(prefer) != len(p.orgReaders) {
+	if len(prefer) != len(p.readers) {
 		return
 	}
-	// Copy so we don't change our input.
-	tmp := make([]io.ReaderAt, len(p.orgReaders))
-	copy(tmp, p.orgReaders)
-	p.readers = tmp
+	// Reorder only the indices. Each reader keeps its original shard and
+	// buffer even if several swaps displace the same non-preferred reader.
 	// next is the next non-preferred index.
 	next := 0
 	for i, ok := range prefer {
@@ -104,11 +100,7 @@ func (p *parallelReader) preferReaders(prefer []bool) {
 			next++
 			continue
 		}
-		// Move reader with index i to index next.
-		// Do this by swapping next and i
-		p.readers[next], p.readers[i] = p.readers[i], p.readers[next]
-		p.readerToBuf[next] = i
-		p.readerToBuf[i] = next
+		p.readerToBuf[next], p.readerToBuf[i] = p.readerToBuf[i], p.readerToBuf[next]
 		next++
 	}
 }
@@ -129,6 +121,11 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 	newBuf := dst
 	if len(dst) != len(p.readers) {
 		newBuf = make([][]byte, len(p.readers))
+		// Reed-Solomon accepts zero-length destinations with capacity. Lend
+		// it the unused, isolated pool slots for any missing shards.
+		for i := range newBuf {
+			newBuf[i] = p.buf[i][:0]
+		}
 	} else {
 		for i := range newBuf {
 			newBuf[i] = newBuf[i][:0]
@@ -175,13 +172,13 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			rr := p.readers[i]
+			bufIdx := p.readerToBuf[i]
+			rr := p.readers[bufIdx]
 			if rr == nil {
 				// Since reader is nil, trigger another read.
 				readTriggerCh <- true
 				return
 			}
-			bufIdx := p.readerToBuf[i]
 			if p.buf[bufIdx] == nil {
 				// Reading first time on this disk, hence the buffer needs to be allocated.
 				// Subsequent reads will reuse this buffer.
@@ -202,11 +199,10 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 				}
 
 				// This will be communicated upstream.
-				p.orgReaders[bufIdx] = nil
-				if br, ok := p.readers[i].(io.Closer); ok {
+				p.readers[bufIdx] = nil
+				if br, ok := rr.(io.Closer); ok {
 					br.Close()
 				}
-				p.readers[i] = nil
 
 				// Since ReadAt returned error, trigger another read.
 				readTriggerCh <- true

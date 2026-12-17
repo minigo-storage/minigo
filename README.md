@@ -16,8 +16,8 @@ for Linux amd64 and arm64. Docker selects the matching platform automatically:
 docker pull minigostorage/minigo:latest
 ```
 
-The current release is [Minigo 3.0.5](docs/releases/3.0.5.md), available as
-`minigostorage/minigo:3.0.5`. Use the recorded image digest to pin a deployment. See
+For [Minigo 3.1.0](docs/releases/3.1.0.md), use the image
+`minigostorage/minigo:3.1.0`. Use the recorded image digest to pin a deployment. See
 [image publication](docs/publishing.md) for tags, checks and the release workflow.
 
 ## Contact and contributions
@@ -120,9 +120,9 @@ Minigo architectures have separate executable smoke tests.
 [Completed local validation](docs/validation.md) records the final image IDs,
 passing same-volume result, browser checks, security assessments and scope.
 
-[Performance work](docs/performance.md) records measured allocation and hashing
-improvements, idle buffer-cache behavior, and the listing experiment deferred
-because it slowed larger scans.
+The [3.1.0 comparison](docs/releases/3.1.0.md#regression-and-benchmark-comparison)
+covers recovery reads, small listing queues and console performance. Earlier
+[performance work](docs/performance.md) covers hashing and idle buffer retention.
 
 This is a compatibility baseline with a substantive single-volume acceptance
 suite, not proof of every deployment or failure mode. Distributed upgrades,

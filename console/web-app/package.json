@@ -1,6 +1,6 @@
 {
   "name": "minigo-console",
-  "version": "3.0.5",
+  "version": "3.1.0",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
