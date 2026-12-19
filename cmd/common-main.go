@@ -721,6 +721,10 @@ func serverHandleEarlyEnvVars() {
 
 func serverHandleEnvVars() {
 	var err error
+	newObjectBlocks, err = parseObjectBlocks(env.Get("MINIGO_BLOCK_SIZE_KIB", ""), env.Get("MINIGO_BLOCK_SIZE_BUCKETS", ""))
+	if err != nil {
+		logger.Fatal(err, "Invalid storage block configuration")
+	}
 	if globalBrowserEnabled {
 		if redirectURL := env.Get(config.EnvBrowserRedirectURL, ""); redirectURL != "" {
 			u, err := xnet.ParseHTTPURL(redirectURL)

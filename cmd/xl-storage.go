@@ -2553,8 +2553,70 @@ func skipAccessChecks(volume string) (ok bool) {
 	return strings.HasPrefix(volume, minioMetaBucket)
 }
 
+// stageMultipart leaves the upload (including its original xl.meta) retryable
+// until the caller commits on a quorum of drives. Only selected data files
+// are published. A hard link keeps the exact part inode without copying data.
+func (s *xlStorage) stageMultipart(ctx context.Context, upload, tmp string, fi FileInfo) error {
+	if fi.Size == 0 {
+		return nil
+	}
+	if _, err := uuid.Parse(fi.DataDir); err != nil {
+		return errFileCorrupt
+	}
+	root := pathJoin(s.drivePath, minioMetaTmpBucket)
+	dir := pathJoin(tmp, fi.DataDir)
+	if err := mkdirAll(pathJoin(root, dir), 0o777, root); err != nil {
+		return osErrToFileErr(err)
+	}
+	src := pathJoin(s.drivePath, minioMetaMultipartBucket, upload, fi.DataDir)
+	for _, part := range fi.Parts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := "part." + strconv.Itoa(part.Number)
+		from, to := pathJoin(src, name), pathJoin(dir, name)
+		if err := os.Link(from, pathJoin(root, to)); err != nil {
+			if !errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EXDEV) {
+				return osErrToFileErr(err)
+			}
+			// Some mounted filesystems do not provide hard links.
+			if err := s.copyMultipartShard(ctx, from, to); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *xlStorage) copyMultipartShard(ctx context.Context, src, dst string) error {
+	file, err := OpenFile(src, readMode, 0)
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return osErrToFileErr(err)
+	}
+	return s.CreateFile(ctx, "", minioMetaTmpBucket, dst, info.Size(), diskHealthReader(ctx, file))
+}
+
 // RenameData - rename source path to destination path atomically, metadata and data directory.
 func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (res RenameDataResp, err error) {
+	multipart := srcVolume == minioMetaMultipartBucket
+	if multipart {
+		tmp := mustGetUUID()
+		defer func() {
+			if err != nil {
+				_ = removeAll(pathJoin(s.drivePath, minioMetaTmpBucket, tmp))
+			}
+		}()
+		if err = s.stageMultipart(ctx, srcPath, tmp, fi); err != nil {
+			return res, err
+		}
+		srcVolume, srcPath = minioMetaTmpBucket, tmp
+	}
+
 	defer func() {
 		ignoredErrs := []error{
 			errFileNotFound,
@@ -2868,6 +2930,16 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			s.deleteFile(dstVolumeDir, dstDataPath, false, false)
 			return res, osErrToFileErr(err)
 		}
+		if multipart {
+			// An error after the data rename but before xl.meta is published
+			// must not leave this attempt's directory blocking the retry.
+			// Only undo a rename that succeeded under the object lock.
+			defer func() {
+				if err != nil {
+					_ = Rename(dstDataPath, pathutil.Clean(srcDataPath))
+				}
+			}()
+		}
 		diskHealthCheckOK(ctx, err)
 	}
 
@@ -2904,14 +2976,8 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 		return res, osErrToFileErr(err)
 	}
 
-	if srcVolume != minioMetaMultipartBucket {
-		// srcFilePath is some-times minioMetaTmpBucket, an attempt to
-		// remove the temporary folder is enough since at this point
-		// ideally all transaction should be complete.
-		Remove(pathutil.Dir(srcFilePath))
-	} else {
-		s.deleteFile(srcVolumeDir, pathutil.Dir(srcFilePath), true, false)
-	}
+	// The multipart source is cleaned by the caller after quorum commit.
+	Remove(pathutil.Dir(srcFilePath))
 	return res, nil
 }
 
@@ -3157,7 +3223,7 @@ func (s *xlStorage) ReadParts(ctx context.Context, volume string, partMetaPaths 
 
 		if err := Access(pathJoin(volumeDir, pathutil.Dir(partMetaPath), fmt.Sprintf("part.%d", partNumber))); err != nil {
 			parts[idx] = &ObjectPartInfo{
-				Error:  err.Error(),
+				Error:  osErrToFileErr(err).Error(),
 				Number: partNumber,
 			}
 			continue
@@ -3175,7 +3241,7 @@ func (s *xlStorage) ReadParts(ctx context.Context, volume string, partMetaPaths 
 		pinfo := &ObjectPartInfo{}
 		if _, err = pinfo.UnmarshalMsg(data); err != nil {
 			parts[idx] = &ObjectPartInfo{
-				Error:  err.Error(),
+				Error:  errFileCorrupt.Error(),
 				Number: partNumber,
 			}
 			continue

@@ -55,6 +55,7 @@ func newWholeBitrotWriter(disk StorageAPI, volume, filePath string, algo BitrotA
 
 // Implementation to verify bitrot for the whole file.
 type wholeBitrotReader struct {
+	ctx        context.Context
 	disk       StorageAPI
 	volume     string
 	filePath   string
@@ -66,7 +67,7 @@ type wholeBitrotReader struct {
 func (b *wholeBitrotReader) ReadAt(buf []byte, offset int64) (n int, err error) {
 	if b.buf == nil {
 		b.buf = make([]byte, b.tillOffset-offset)
-		if _, err := b.disk.ReadFile(context.TODO(), b.volume, b.filePath, offset, b.buf, b.verifier); err != nil {
+		if _, err := b.disk.ReadFile(b.ctx, b.volume, b.filePath, offset, b.buf, b.verifier); err != nil {
 			return 0, err
 		}
 	}
@@ -79,8 +80,9 @@ func (b *wholeBitrotReader) ReadAt(buf []byte, offset int64) (n int, err error) 
 }
 
 // Returns whole-file bitrot reader.
-func newWholeBitrotReader(disk StorageAPI, volume, filePath string, algo BitrotAlgorithm, tillOffset int64, sum []byte) *wholeBitrotReader {
+func newWholeBitrotReader(ctx context.Context, disk StorageAPI, volume, filePath string, algo BitrotAlgorithm, tillOffset int64, sum []byte) *wholeBitrotReader {
 	return &wholeBitrotReader{
+		ctx:        ctx,
 		disk:       disk,
 		volume:     volume,
 		filePath:   filePath,

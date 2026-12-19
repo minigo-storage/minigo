@@ -40,7 +40,7 @@ import (
 type apiConfig struct {
 	mu sync.RWMutex
 
-	requestsPool           chan struct{}
+	requestsPool           *requestPool
 	clusterDeadline        time.Duration
 	listQuorum             string
 	corsAllowOrigins       []string
@@ -153,13 +153,14 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int, legacy bool) {
 		logger.Info("Configured max API requests per node based on available memory: %d", apiRequestsMaxPerNode)
 	}
 
-	if cap(t.requestsPool) != apiRequestsMaxPerNode {
+	apiRequestsMaxPerNode = max(1, apiRequestsMaxPerNode)
+	if t.requestsPool.capacity() != apiRequestsMaxPerNode {
 		// Only replace if needed.
 		// Existing requests will use the previous limit,
 		// but new requests will use the new limit.
 		// There will be a short overlap window,
 		// but this shouldn't last long.
-		t.requestsPool = make(chan struct{}, apiRequestsMaxPerNode)
+		t.requestsPool = newRequestPool(apiRequestsMaxPerNode)
 	}
 	listQuorum := cfg.ListQuorum
 	if listQuorum == "" {
@@ -292,16 +293,12 @@ func (t *apiConfig) getRequestsPoolCapacity() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	return cap(t.requestsPool)
+	return t.requestsPool.capacity()
 }
 
-func (t *apiConfig) getRequestsPool() chan struct{} {
+func (t *apiConfig) getRequestsPool() *requestPool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-
-	if t.requestsPool == nil {
-		return nil
-	}
 
 	return t.requestsPool
 }
@@ -337,36 +334,27 @@ func maxClients(f http.HandlerFunc) http.HandlerFunc {
 			tc.FuncName = "s3.MaxClients"
 		}
 
-		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(cap(pool)))
-		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(cap(pool)-len(pool)))
+		writes := pool.writeSlots(r.Method)
+		limit := cap(pool.shared) + cap(writes)
+		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))
+		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(limit-len(pool.shared)-len(writes)))
 
 		ctx := r.Context()
-		select {
-		case pool <- struct{}{}:
-			defer func() { <-pool }()
-			globalHTTPStats.addRequestsInQueue(-1)
-			if contextCanceled(ctx) {
-				w.WriteHeader(499)
-				return
-			}
-			f.ServeHTTP(w, r)
-		case <-r.Context().Done():
-			globalHTTPStats.addRequestsInQueue(-1)
-			// When the client disconnects before getting the S3 handler
-			// status code response, set the status code to 499 so this request
-			// will be properly audited and traced.
-			w.WriteHeader(499)
-		default:
-			globalHTTPStats.addRequestsInQueue(-1)
-			if contextCanceled(ctx) {
-				w.WriteHeader(499)
-				return
-			}
-			// Send a http timeout message
-			writeErrorResponse(ctx, w,
-				errorCodes.ToAPIErr(ErrTooManyRequests),
-				r.URL)
+		slot := pool.acquire(ctx, writes, admissionWait)
+		globalHTTPStats.addRequestsInQueue(-1)
+		if slot != nil {
+			defer func() { <-slot }()
 		}
+		if ctx.Err() != nil {
+			w.WriteHeader(499)
+			return
+		}
+		if slot == nil {
+			globalHTTPStats.rejectedOverload.Add(1)
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrTooManyRequests), r.URL)
+			return
+		}
+		f.ServeHTTP(w, r)
 	}
 }
 

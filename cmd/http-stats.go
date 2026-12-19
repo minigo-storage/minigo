@@ -373,6 +373,7 @@ type HTTPStats struct {
 	s3RequestsInQueue       int32 // ref: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
 	_                       int32 // For 64 bits alignment
 	s3RequestsIncoming      uint64
+	rejectedOverload        atomic.Uint64
 	rejectedRequestsAuth    uint64
 	rejectedRequestsTime    uint64
 	rejectedRequestsHeader  uint64

@@ -54,10 +54,12 @@ func testBitrotReaderWriterAlgo(t *testing.T, bitrotAlgo BitrotAlgorithm) {
 		t.Fatal(err)
 	}
 	if bw, ok := writer.(io.Closer); ok {
-		bw.Close()
+		if err := bw.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	reader := newBitrotReader(disk, nil, volume, filePath, 35, bitrotAlgo, bitrotWriterSum(writer), 10)
+	reader := newBitrotReader(t.Context(), disk, nil, volume, filePath, 35, bitrotAlgo, bitrotWriterSum(writer), 10)
 	b := make([]byte, 10)
 	if _, err = reader.ReadAt(b, 0); err != nil {
 		t.Fatal(err)
@@ -77,6 +79,7 @@ func testBitrotReaderWriterAlgo(t *testing.T, bitrotAlgo BitrotAlgorithm) {
 }
 
 func TestAllBitrotAlgorithms(t *testing.T) {
+	minigoDecodePool(t)
 	for bitrotAlgo := range bitrotAlgorithms {
 		testBitrotReaderWriterAlgo(t, bitrotAlgo)
 	}
