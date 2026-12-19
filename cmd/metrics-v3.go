@@ -84,6 +84,7 @@ func newMetricGroups(r *prometheus.Registry) *metricsV3Collection {
 			apiRejectedHeaderTotalMD,
 			apiRejectedTimestampTotalMD,
 			apiRejectedInvalidTotalMD,
+			apiRejectedOverloadTotalMD,
 
 			apiRequestsWaitingTotalMD,
 			apiRequestsIncomingTotalMD,

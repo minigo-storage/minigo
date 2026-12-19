@@ -27,6 +27,7 @@ const (
 	apiRejectedAuthTotal      MetricName = "rejected_auth_total"
 	apiRejectedHeaderTotal    MetricName = "rejected_header_total"
 	apiRejectedTimestampTotal MetricName = "rejected_timestamp_total"
+	apiRejectedOverloadTotal  MetricName = "rejected_overload_total"
 	apiRejectedInvalidTotal   MetricName = "rejected_invalid_total"
 
 	apiRequestsWaitingTotal  MetricName = "waiting_total"
@@ -52,7 +53,8 @@ var (
 		"Total number of requests rejected for invalid header", "type")
 	apiRejectedTimestampTotalMD = NewCounterMD(apiRejectedTimestampTotal,
 		"Total number of requests rejected for invalid timestamp", "type")
-	apiRejectedInvalidTotalMD = NewCounterMD(apiRejectedInvalidTotal,
+	apiRejectedOverloadTotalMD = NewCounterMD(apiRejectedOverloadTotal, "S3 requests rejected at the concurrency limit", "type")
+	apiRejectedInvalidTotalMD  = NewCounterMD(apiRejectedInvalidTotal,
 		"Total number of invalid requests", "type")
 
 	apiRequestsWaitingTotalMD = NewGaugeMD(apiRequestsWaitingTotal,
@@ -99,6 +101,7 @@ func loadAPIRequestsHTTPMetrics(ctx context.Context, m MetricValues, _ *metricsC
 	m.Set(apiRejectedAuthTotal, float64(httpStats.TotalS3RejectedAuth), "type", "s3")
 	m.Set(apiRejectedTimestampTotal, float64(httpStats.TotalS3RejectedTime), "type", "s3")
 	m.Set(apiRejectedHeaderTotal, float64(httpStats.TotalS3RejectedHeader), "type", "s3")
+	m.Set(apiRejectedOverloadTotal, float64(globalHTTPStats.rejectedOverload.Load()), "type", "s3")
 	m.Set(apiRejectedInvalidTotal, float64(httpStats.TotalS3RejectedInvalid), "type", "s3")
 	m.Set(apiRequestsWaitingTotal, float64(httpStats.S3RequestsInQueue), "type", "s3")
 	m.Set(apiRequestsIncomingTotal, float64(httpStats.S3RequestsIncoming), "type", "s3")

@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -109,11 +110,11 @@ func newBitrotWriter(disk StorageAPI, origvolume, volume, filePath string, lengt
 	return newWholeBitrotWriter(disk, volume, filePath, algo, shardSize)
 }
 
-func newBitrotReader(disk StorageAPI, data []byte, bucket string, filePath string, tillOffset int64, algo BitrotAlgorithm, sum []byte, shardSize int64) io.ReaderAt {
+func newBitrotReader(ctx context.Context, disk StorageAPI, data []byte, bucket string, filePath string, tillOffset int64, algo BitrotAlgorithm, sum []byte, shardSize int64) io.ReaderAt {
 	if algo == HighwayHash256S {
-		return newStreamingBitrotReader(disk, data, bucket, filePath, tillOffset, algo, shardSize)
+		return newStreamingBitrotReader(ctx, disk, data, bucket, filePath, tillOffset, algo, shardSize)
 	}
-	return newWholeBitrotReader(disk, bucket, filePath, algo, tillOffset, sum)
+	return newWholeBitrotReader(ctx, disk, bucket, filePath, algo, tillOffset, sum)
 }
 
 // Close all the readers.

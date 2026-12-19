@@ -318,7 +318,7 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 	}
 
 	// Reply back invalid range if the input offset and length fall out of range.
-	if startOffset > fi.Size || startOffset+length > fi.Size {
+	if startOffset < 0 || startOffset > fi.Size || length > fi.Size-startOffset {
 		return InvalidRange{startOffset, length, fi.Size}
 	}
 
@@ -380,7 +380,7 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 			}
 			checksumInfo := metaArr[index].Erasure.GetChecksumInfo(partNumber)
 			partPath := pathJoin(object, metaArr[index].DataDir, fmt.Sprintf("part.%d", partNumber))
-			readers[index] = newBitrotReader(disk, metaArr[index].Data, bucket, partPath, tillOffset,
+			readers[index] = newBitrotReader(ctx, disk, metaArr[index].Data, bucket, partPath, tillOffset,
 				checksumInfo.Algorithm, checksumInfo.Hash, erasure.ShardSize())
 
 			// Prefer local disks
@@ -1203,7 +1203,7 @@ func (er erasureObjects) putMetacacheObject(ctx context.Context, key string, r *
 	modTime := UTCNow()
 
 	for i, w := range writers {
-		if w == nil {
+		if w == nil || closeErrs[i] != nil {
 			// Make sure to avoid writing to disks which we couldn't complete in erasure.Encode()
 			onlineDisks[i] = nil
 			continue
@@ -1344,6 +1344,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	partsMetadata := make([]FileInfo, len(storageDisks))
 
 	fi := newFileInfo(pathJoin(bucket, object), dataDrives, parityDrives)
+	fi.Erasure.BlockSize = newObjectBlocks.forBucket(bucket)
 	fi.VersionID = opts.VersionID
 	if opts.Versioned && fi.VersionID == "" {
 		fi.VersionID = mustGetUUID()
@@ -1499,7 +1500,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		}
 	}
 	for i, w := range writers {
-		if w == nil {
+		if w == nil || closeErrs[i] != nil {
 			onlineDisks[i] = nil
 			continue
 		}

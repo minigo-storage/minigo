@@ -1,8 +1,8 @@
 # Minigo Helm chart
 
 This chart retains the upstream `minio` chart/resource naming for upgrade
-compatibility and deploys `minigostorage/minigo:3.1.0` for both the storage server
-and `mc` setup jobs. Install chart version 5.5.0 from this repository.
+compatibility and deploys `minigostorage/minigo:3.2.0` for both the storage server
+and `mc` setup jobs. Install chart version 5.6.0 from this repository.
 
 Supply a Kubernetes Secret with `rootUser` and `rootPassword` keys containing
 unique credentials, and review storage and topology values before installation:

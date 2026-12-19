@@ -111,8 +111,7 @@ func (er erasureObjects) checkUploadIDExists(ctx context.Context, bucket, object
 	return fi, partsMetadata, err
 }
 
-// cleanupMultipartPath removes all extraneous files and parts from the multipart folder, this is used per CompleteMultipart.
-// do not use this function outside of completeMultipartUpload()
+// cleanupMultipartPath removes old or partially written files during part replacement.
 func (er erasureObjects) cleanupMultipartPath(ctx context.Context, paths ...string) {
 	storageDisks := er.getDisks()
 
@@ -455,6 +454,7 @@ func (er erasureObjects) newMultipartUpload(ctx context.Context, bucket string, 
 	partsMetadata := make([]FileInfo, len(onlineDisks))
 
 	fi := newFileInfo(pathJoin(bucket, object), dataDrives, parityDrives)
+	fi.Erasure.BlockSize = newObjectBlocks.forBucket(bucket)
 	fi.VersionID = opts.VersionID
 	if opts.Versioned && fi.VersionID == "" {
 		fi.VersionID = mustGetUUID()
@@ -688,7 +688,7 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 	}
 
 	for i := range writers {
-		if writers[i] == nil {
+		if writers[i] == nil || closeErrs[i] != nil {
 			onlineDisks[i] = nil
 		}
 	}
@@ -997,7 +997,6 @@ func readParts(ctx context.Context, disks []StorageAPI, bucket string, partMetaP
 	g := errgroup.WithNErrs(len(disks))
 
 	objectPartInfos := make([][]*ObjectPartInfo, len(disks))
-	// Rename file on all underlying storage disks.
 	for index := range disks {
 		g.Go(func() (err error) {
 			if disks[index] == nil {
@@ -1008,83 +1007,71 @@ func readParts(ctx context.Context, disks []StorageAPI, bucket string, partMetaP
 		}, index)
 	}
 
-	if err := reduceReadQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, readQuorum); err != nil {
+	diskErrs := g.Wait()
+	if err := reduceReadQuorumErrs(ctx, diskErrs, objectOpIgnoredErrs, readQuorum); err != nil {
 		return nil, err
 	}
 
-	partInfosInQuorum := make([]ObjectPartInfo, len(partMetaPaths))
-	for pidx := range partMetaPaths {
-		// partMetaQuorumMap uses
-		//  - path/to/part.N as key to collate errors from failed drives.
-		//  - part ETag to collate part metadata
-		partMetaQuorumMap := make(map[string]int, len(partNumbers))
-		var pinfos []*ObjectPartInfo
-		for idx := range disks {
-			if len(objectPartInfos[idx]) != len(partMetaPaths) {
-				partMetaQuorumMap[partMetaPaths[pidx]]++
+	// Each drive casts one vote per part. Keep storage errors distinct
+	// from absent parts and never combine votes for different ETags.
+	type vote struct {
+		etag, failure string
+	}
+	votes := make(map[vote]int, len(disks))
+	result := make([]ObjectPartInfo, len(partNumbers))
+	for i, number := range partNumbers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		clear(votes)
+		var best *ObjectPartInfo
+		var failure string
+		var validCount, failedCount int
+		var tied bool
+		for d, infos := range objectPartInfos {
+			if diskErrs[d] != nil || len(infos) != len(partNumbers) || infos[i] == nil {
 				continue
 			}
-
-			pinfo := objectPartInfos[idx][pidx]
-			if pinfo != nil && pinfo.ETag != "" {
-				pinfos = append(pinfos, pinfo)
-				partMetaQuorumMap[pinfo.ETag]++
+			info := infos[i]
+			if info.Error != "" || info.ETag == "" || info.Number != number {
+				cause := info.Error
+				if cause == "" {
+					cause = errFileCorrupt.Error()
+				}
+				key := vote{failure: cause}
+				votes[key]++
+				if votes[key] > failedCount {
+					failure, failedCount = cause, votes[key]
+				}
 				continue
 			}
-			partMetaQuorumMap[partMetaPaths[pidx]]++
-		}
-
-		var maxQuorum int
-		var maxETag string
-		var maxPartMeta string
-		for etag, quorum := range partMetaQuorumMap {
-			if maxQuorum < quorum {
-				maxQuorum = quorum
-				maxETag = etag
-				maxPartMeta = etag
+			key := vote{etag: info.ETag}
+			votes[key]++
+			if n := votes[key]; n > validCount {
+				best, validCount, tied = info, n, false
+			} else if n == validCount {
+				tied = true
 			}
 		}
-		// found is a representative ObjectPartInfo which either has the maximally occurring ETag or an error.
-		var found *ObjectPartInfo
-		for _, pinfo := range pinfos {
-			if pinfo == nil {
-				continue
-			}
-			if maxETag != "" && pinfo.ETag == maxETag {
-				found = pinfo
-				break
-			}
-			if pinfo.ETag == "" && maxPartMeta != "" && path.Base(maxPartMeta) == fmt.Sprintf("part.%d.meta", pinfo.Number) {
-				found = pinfo
-				break
-			}
-		}
-
-		if found != nil && found.ETag != "" && partMetaQuorumMap[maxETag] >= readQuorum {
-			partInfosInQuorum[pidx] = *found
+		if validCount >= readQuorum && !tied {
+			result[i] = *best
 			continue
 		}
-		partInfosInQuorum[pidx] = ObjectPartInfo{
-			Number: partNumbers[pidx],
-			Error: InvalidPart{
-				PartNumber: partNumbers[pidx],
-			}.Error(),
+		if failedCount < readQuorum {
+			return nil, errErasureReadQuorum
+		}
+		switch failure {
+		case errFileNotFound.Error(), os.ErrNotExist.Error(), "no such file or directory":
+			return nil, InvalidPart{PartNumber: number}
+		case context.Canceled.Error():
+			return nil, context.Canceled
+		case context.DeadlineExceeded.Error():
+			return nil, context.DeadlineExceeded
+		default:
+			return nil, toStorageErr(errors.New(failure))
 		}
 	}
-	return partInfosInQuorum, nil
-}
-
-func objPartToPartErr(part ObjectPartInfo) error {
-	if strings.Contains(part.Error, "file not found") {
-		return InvalidPart{PartNumber: part.Number}
-	}
-	if strings.Contains(part.Error, "Specified part could not be found") {
-		return InvalidPart{PartNumber: part.Number}
-	}
-	if strings.Contains(part.Error, errErasureReadQuorum.Error()) {
-		return errErasureReadQuorum
-	}
-	return errors.New(part.Error)
+	return result, nil
 }
 
 // CompleteMultipartUpload - completes an ongoing multipart
@@ -1143,6 +1130,11 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	partMetaPaths := make([]string, len(parts))
 	partNumbers := make([]int, len(parts))
 	for idx, part := range parts {
+		// HTTP already checks ascending order. Internal repair callers may
+		// supply distinct parts in reverse order. Keep their request order.
+		if idx > 0 && parts[idx-1].PartNumber == part.PartNumber {
+			return oi, InvalidPart{PartNumber: part.PartNumber}
+		}
 		partMetaPaths[idx] = pathJoin(partPath, fmt.Sprintf("part.%d.meta", part.PartNumber))
 		partNumbers[idx] = part.PartNumber
 	}
@@ -1214,24 +1206,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		opts.EncryptFn = metadataEncrypter(key)
 	}
 
-	for idx, part := range partInfoFiles {
-		if part.Error != "" {
-			err = objPartToPartErr(part)
-			bugLogIf(ctx, err)
-			return oi, err
-		}
-
-		if parts[idx].PartNumber != part.Number {
-			internalLogIf(ctx, fmt.Errorf("part.%d.meta has incorrect corresponding part number: expected %d, got %d", parts[idx].PartNumber, parts[idx].PartNumber, part.Number))
-			return oi, InvalidPart{
-				PartNumber: part.Number,
-			}
-		}
-
-		// Add the current part.
-		fi.AddObjectPart(part.Number, part.ETag, part.Size, part.ActualSize, part.ModTime, part.Index, part.Checksums)
-	}
-
 	// Calculate full object size.
 	var objectSize int64
 
@@ -1242,9 +1216,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	// Order parts metadata in accordance with distribution order.
 	onlineDisks, partsMetadata = shuffleDisksAndPartsMetadataByIndex(onlineDisks, partsMetadata, fi)
 
-	// Save current erasure metadata for validation.
-	currentFI := fi
-
 	// Allocate parts similar to incoming slice.
 	fi.Parts = make([]ObjectPartInfo, len(parts))
 
@@ -1253,16 +1224,8 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 
 	// Validate each part and then commit to disk.
 	for i, part := range parts {
-		partIdx := objectPartIndex(currentFI.Parts, part.PartNumber)
-		// All parts should have same part number.
-		if partIdx == -1 {
-			invp := InvalidPart{
-				PartNumber: part.PartNumber,
-				GotETag:    part.ETag,
-			}
-			return oi, invp
-		}
-		expPart := currentFI.Parts[partIdx]
+		// readParts validated each part number and returned request order.
+		expPart := partInfoFiles[i]
 
 		// ensure that part ETag is canonicalized to strip off extraneous quotes
 		part.ETag = canonicalizeETag(part.ETag)
@@ -1316,7 +1279,7 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 
 		// All parts except the last part has to be at least 5MB.
-		if (i < len(parts)-1) && !isMinAllowedPartSize(currentFI.Parts[partIdx].ActualSize) {
+		if (i < len(parts)-1) && !isMinAllowedPartSize(expPart.ActualSize) {
 			return oi, PartTooSmall{
 				PartNumber: part.PartNumber,
 				PartSize:   expPart.ActualSize,
@@ -1424,22 +1387,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		}
 	}
 
-	paths := make([]string, 0, len(currentFI.Parts))
-	// Remove parts that weren't present in CompleteMultipartUpload request.
-	for _, curpart := range currentFI.Parts {
-		paths = append(paths, pathJoin(uploadIDPath, currentFI.DataDir, fmt.Sprintf("part.%d.meta", curpart.Number)))
-
-		if objectPartIndex(fi.Parts, curpart.Number) == -1 {
-			// Delete the missing part files. e.g,
-			// Request 1: NewMultipart
-			// Request 2: PutObjectPart 1
-			// Request 3: PutObjectPart 2
-			// Request 4: CompleteMultipartUpload --part 2
-			// N.B. 1st part is not present. This part should be removed from the storage.
-			paths = append(paths, pathJoin(uploadIDPath, currentFI.DataDir, fmt.Sprintf("part.%d", curpart.Number)))
-		}
-	}
-
 	if !opts.NoLock {
 		lk := er.NewNSLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
@@ -1449,8 +1396,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
 	}
-
-	er.cleanupMultipartPath(ctx, paths...) // cleanup all part.N.meta, and skipped part.N's before final rename().
 
 	defer func() {
 		if err == nil {

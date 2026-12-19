@@ -131,13 +131,19 @@ func (e *Erasure) ShardFileSize(totalLength int64) int64 {
 	return numShards*e.ShardSize() + lastShardSize
 }
 
-// ShardFileOffset - returns the effective offset where erasure reading begins.
+// ShardFileOffset returns the exclusive shard end for the blocks a range touches.
 func (e *Erasure) ShardFileOffset(startOffset, length, totalLength int64) int64 {
-	shardSize := e.ShardSize()
-	shardFileSize := e.ShardFileSize(totalLength)
-	endShard := (startOffset + length) / e.blockSize
-	tillOffset := min(endShard*shardSize+shardSize, shardFileSize)
-	return tillOffset
+	if startOffset < 0 || length <= 0 || startOffset >= totalLength {
+		return 0
+	}
+	if length >= totalLength-startOffset {
+		return e.ShardFileSize(totalLength)
+	}
+	last := (startOffset + length - 1) / e.blockSize
+	if last == totalLength/e.blockSize {
+		return e.ShardFileSize(totalLength)
+	}
+	return (last + 1) * e.ShardSize()
 }
 
 // erasureSelfTest performs a self-test to ensure that erasure

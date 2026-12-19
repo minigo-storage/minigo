@@ -116,6 +116,30 @@ func (p *parallelReader) canDecode(buf [][]byte) bool {
 	return bufCount >= p.dataBlocks
 }
 
+// readShard owns one buffer and reader slot for the duration of Read.
+func (p *parallelReader) readShard(i int) ([]byte, error) {
+	r := p.readers[i]
+	if r == nil {
+		return nil, errDiskNotFound
+	}
+	if p.buf[i] == nil {
+		p.buf[i] = make([]byte, p.shardSize)
+	}
+	buf := p.buf[i][:p.shardSize]
+	n, err := r.ReadAt(buf, p.offset)
+	if err == nil && n == len(buf) {
+		return buf, nil
+	}
+	if err == nil {
+		err = io.ErrUnexpectedEOF
+	}
+	p.readers[i] = nil
+	if closer, ok := r.(io.Closer); ok {
+		_ = closer.Close()
+	}
+	return nil, err
+}
+
 // Read reads from readers in parallel. Returns p.dataBlocks number of bufs.
 func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 	newBuf := dst
@@ -137,6 +161,17 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 		p.shardSize = p.shardFileSize - p.offset
 	}
 	if p.shardSize == 0 {
+		return newBuf, nil
+	}
+
+	// No parallel work or alternate shard exists on a single drive.
+	if len(p.readers) == 1 && p.dataBlocks == 1 {
+		buf, err := p.readShard(0)
+		if err != nil {
+			return nil, fmt.Errorf("%w (single drive: %v)", errErasureReadQuorum, err)
+		}
+		newBuf[0] = buf
+		p.offset += p.shardSize
 		return newBuf, nil
 	}
 
@@ -173,21 +208,7 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 		go func(i int) {
 			defer wg.Done()
 			bufIdx := p.readerToBuf[i]
-			rr := p.readers[bufIdx]
-			if rr == nil {
-				// Since reader is nil, trigger another read.
-				readTriggerCh <- true
-				return
-			}
-			if p.buf[bufIdx] == nil {
-				// Reading first time on this disk, hence the buffer needs to be allocated.
-				// Subsequent reads will reuse this buffer.
-				p.buf[bufIdx] = make([]byte, p.shardSize)
-			}
-			// For the last shard, the shardsize might be less than previous shard sizes.
-			// Hence the following statement ensures that the buffer size is reset to the right size.
-			p.buf[bufIdx] = p.buf[bufIdx][:p.shardSize]
-			n, err := rr.ReadAt(p.buf[bufIdx], p.offset)
+			buf, err := p.readShard(bufIdx)
 			if err != nil {
 				switch {
 				case errors.Is(err, errFileNotFound):
@@ -198,18 +219,12 @@ func (p *parallelReader) Read(dst [][]byte) ([][]byte, error) {
 					atomic.AddInt32(&disksNotFound, 1)
 				}
 
-				// This will be communicated upstream.
-				p.readers[bufIdx] = nil
-				if br, ok := rr.(io.Closer); ok {
-					br.Close()
-				}
-
 				// Since ReadAt returned error, trigger another read.
 				readTriggerCh <- true
 				return
 			}
 			newBufLK.Lock()
-			newBuf[bufIdx] = p.buf[bufIdx][:n]
+			newBuf[bufIdx] = buf
 			newBufLK.Unlock()
 			// Since ReadAt returned success, there is no need to trigger another read.
 			readTriggerCh <- false
@@ -237,7 +252,7 @@ func (e Erasure) Decode(ctx context.Context, writer io.Writer, readers []io.Read
 	if offset < 0 || length < 0 {
 		return -1, errInvalidArgument
 	}
-	if offset+length > totalLength {
+	if offset > totalLength || length > totalLength-offset {
 		return -1, errInvalidArgument
 	}
 
@@ -257,6 +272,9 @@ func (e Erasure) Decode(ctx context.Context, writer io.Writer, readers []io.Read
 	var bytesWritten int64
 	var bufs [][]byte
 	for block := startBlock; block <= endBlock; block++ {
+		if err := ctx.Err(); err != nil {
+			return bytesWritten, err
+		}
 		var blockOffset, blockLength int64
 		switch {
 		case startBlock == endBlock:
@@ -278,6 +296,9 @@ func (e Erasure) Decode(ctx context.Context, writer io.Writer, readers []io.Read
 
 		var err error
 		bufs, err = reader.Read(bufs)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return bytesWritten, ctxErr
+		}
 		if len(bufs) > 0 {
 			// Set only if there are be enough data for reconstruction.
 			// and only for expected errors, also set once.
@@ -332,6 +353,9 @@ func (e Erasure) Heal(ctx context.Context, writers []io.Writer, readers []io.Rea
 	for block := startBlock; block < endBlock; block++ {
 		var err error
 		bufs, err = reader.Read(bufs)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if len(bufs) > 0 {
 			if errors.Is(err, errFileNotFound) || errors.Is(err, errFileCorrupt) {
 				if derr == nil {

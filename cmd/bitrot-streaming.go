@@ -25,7 +25,6 @@ import (
 	"io"
 	"sync"
 
-	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/ringbuffer"
 )
@@ -37,6 +36,7 @@ type streamingBitrotWriter struct {
 	h            hash.Hash
 	shardSize    int64
 	canClose     *sync.WaitGroup
+	diskErr      error // Written by CreateFile and read after canClose.Wait.
 	byteBuf      []byte
 	finished     bool
 }
@@ -88,6 +88,10 @@ func (b *streamingBitrotWriter) Close() error {
 	// Hence an immediate Read() on the file can return incorrect data.
 	if b.canClose != nil {
 		b.canClose.Wait()
+		// Closing the producer can succeed before the final disk sync.
+		if b.diskErr != nil {
+			err = b.diskErr
+		}
 	}
 
 	// Recycle the buffer.
@@ -127,13 +131,15 @@ func newStreamingBitrotWriter(disk StorageAPI, origvolume, volume, filePath stri
 			bitrotSumsTotalSize := ceilFrac(length, shardSize) * int64(h.Size()) // Size used for storing bitrot checksums.
 			totalFileSize = bitrotSumsTotalSize + length
 		}
-		rb.CloseWithError(disk.CreateFile(context.TODO(), origvolume, volume, filePath, totalFileSize, rb))
+		bw.diskErr = disk.CreateFile(context.TODO(), origvolume, volume, filePath, totalFileSize, rb)
+		rb.CloseWithError(bw.diskErr)
 	}()
 	return bw
 }
 
 // ReadAt() implementation which verifies the bitrot hash available as part of the stream.
 type streamingBitrotReader struct {
+	ctx        context.Context
 	disk       StorageAPI
 	data       []byte
 	rc         io.Reader
@@ -144,6 +150,7 @@ type streamingBitrotReader struct {
 	h          hash.Hash
 	shardSize  int64
 	hashBytes  []byte
+	sum        []byte
 }
 
 func (b *streamingBitrotReader) Close() error {
@@ -151,8 +158,13 @@ func (b *streamingBitrotReader) Close() error {
 		return nil
 	}
 	if closer, ok := b.rc.(io.Closer); ok {
-		// drain the body for connection reuse at network layer.
-		xhttp.DrainBody(io.NopCloser(b.rc))
+		// Only drain short, live HTTP responses for connection reuse.
+		// Never read the rest of a local file on a failed or cancelled GET.
+		const maxDrain = 32 << 10
+		end := b.currOffset + ceilFrac(b.currOffset, b.shardSize)*int64(b.h.Size())
+		if left := b.tillOffset - end; left > 0 && left <= maxDrain && b.ctx.Err() == nil && !b.disk.IsLocal() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(b.rc, maxDrain))
+		}
 		return closer.Close()
 	}
 	return nil
@@ -170,7 +182,7 @@ func (b *streamingBitrotReader) ReadAt(buf []byte, offset int64) (int, error) {
 		b.currOffset = offset
 		streamOffset := (offset/b.shardSize)*int64(b.h.Size()) + offset
 		if len(b.data) == 0 && b.tillOffset != streamOffset {
-			b.rc, err = b.disk.ReadFileStream(context.TODO(), b.volume, b.filePath, streamOffset, b.tillOffset-streamOffset)
+			b.rc, err = b.disk.ReadFileStream(b.ctx, b.volume, b.filePath, streamOffset, b.tillOffset-streamOffset)
 		} else {
 			b.rc = io.NewSectionReader(bytes.NewReader(b.data), streamOffset, b.tillOffset-streamOffset)
 		}
@@ -192,7 +204,7 @@ func (b *streamingBitrotReader) ReadAt(buf []byte, offset int64) (int, error) {
 		return 0, err
 	}
 	b.h.Write(buf)
-	if !bytes.Equal(b.h.Sum(nil), b.hashBytes) {
+	if !bytes.Equal(b.h.Sum(b.sum[:0]), b.hashBytes) {
 		return 0, errFileCorrupt
 	}
 	b.currOffset += int64(len(buf))
@@ -200,9 +212,11 @@ func (b *streamingBitrotReader) ReadAt(buf []byte, offset int64) (int, error) {
 }
 
 // Returns streaming bitrot reader implementation.
-func newStreamingBitrotReader(disk StorageAPI, data []byte, volume, filePath string, tillOffset int64, algo BitrotAlgorithm, shardSize int64) *streamingBitrotReader {
+func newStreamingBitrotReader(ctx context.Context, disk StorageAPI, data []byte, volume, filePath string, tillOffset int64, algo BitrotAlgorithm, shardSize int64) *streamingBitrotReader {
 	h := algo.New()
+	hashes := make([]byte, 2*h.Size())
 	return &streamingBitrotReader{
+		ctx:        ctx,
 		disk:       disk,
 		data:       data,
 		volume:     volume,
@@ -210,6 +224,7 @@ func newStreamingBitrotReader(disk StorageAPI, data []byte, volume, filePath str
 		tillOffset: ceilFrac(tillOffset, shardSize)*int64(h.Size()) + tillOffset,
 		h:          h,
 		shardSize:  shardSize,
-		hashBytes:  make([]byte, h.Size()),
+		hashBytes:  hashes[:h.Size():h.Size()],
+		sum:        hashes[h.Size():],
 	}
 }
