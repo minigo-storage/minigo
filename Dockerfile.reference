@@ -1,6 +1,6 @@
 # Recreate the upstream runtime contract without retired MinIO image/download
 # endpoints. The cached upstream image is retained separately for comparison.
-FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:a21d19f72557aa893a0f6ca1177bb1ffd91df6015e60470a116c50a6a05efcd9
+FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 
 ARG TARGETARCH
 ARG REFERENCE_REVISION
